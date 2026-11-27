@@ -1,0 +1,912 @@
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+use glow::HasContext;
+use glutin::config::{ConfigTemplateBuilder, GlConfig};
+use glutin::context::{
+    ContextApi, ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext, Version,
+};
+use glutin::display::{GetGlDisplay, GlDisplay};
+use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
+use glutin_winit::{DisplayBuilder, GlWindow};
+use raw_window_handle::HasWindowHandle;
+use winit::event_loop::ActiveEventLoop;
+use winit::window::{Window, WindowAttributes};
+
+use crate::renderer::atlas::{GlyphAtlasPacker, ATLAS_SIZE};
+use crate::renderer::font::FontAtlas;
+use crate::renderer::{
+    match_highlight_at, mix_rgb, PaneRenderView, RenderFrame, Renderer, RendererOptions,
+    SearchOverlay, TabBarItem, SEARCH_CURRENT_BG, SEARCH_CURRENT_FG, SEARCH_MATCH_BG,
+};
+use crate::terminal::cell::{CellFlags, Color, Rgb};
+use crate::terminal::palette::Palette;
+
+const VERT_SHADER_330: &str = r#"#version 330 core
+layout (location = 0) in vec2 a_pos;
+layout (location = 1) in vec2 a_size;
+layout (location = 2) in vec2 a_uv_pos;
+layout (location = 3) in vec2 a_uv_size;
+layout (location = 4) in vec4 a_color;
+
+uniform vec2 u_viewport;
+
+out vec2 v_uv;
+out vec4 v_color;
+
+void main() {
+    const vec2 corners[6] = vec2[6](
+        vec2(0.0, 0.0),
+        vec2(1.0, 0.0),
+        vec2(0.0, 1.0),
+        vec2(1.0, 0.0),
+        vec2(1.0, 1.0),
+        vec2(0.0, 1.0)
+    );
+    vec2 corner = corners[gl_VertexID];
+    vec2 px = a_pos + corner * a_size;
+    vec2 ndc = (px / u_viewport) * 2.0 - 1.0;
+    gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
+    v_uv = a_uv_pos + corner * a_uv_size;
+    v_color = a_color;
+}
+"#;
+
+const FRAG_SHADER_330: &str = r#"#version 330 core
+uniform sampler2D u_atlas;
+
+in vec2 v_uv;
+in vec4 v_color;
+
+out vec4 o_color;
+
+void main() {
+    float alpha = texture(u_atlas, v_uv).r;
+    o_color = vec4(v_color.rgb, v_color.a * alpha);
+}
+"#;
+
+const VERT_SHADER_ES300: &str = r#"#version 300 es
+precision highp float;
+layout (location = 0) in vec2 a_pos;
+layout (location = 1) in vec2 a_size;
+layout (location = 2) in vec2 a_uv_pos;
+layout (location = 3) in vec2 a_uv_size;
+layout (location = 4) in vec4 a_color;
+
+uniform vec2 u_viewport;
+
+out vec2 v_uv;
+out vec4 v_color;
+
+void main() {
+    const vec2 corners[6] = vec2[6](
+        vec2(0.0, 0.0),
+        vec2(1.0, 0.0),
+        vec2(0.0, 1.0),
+        vec2(1.0, 0.0),
+        vec2(1.0, 1.0),
+        vec2(0.0, 1.0)
+    );
+    vec2 corner = corners[gl_VertexID];
+    vec2 px = a_pos + corner * a_size;
+    vec2 ndc = (px / u_viewport) * 2.0 - 1.0;
+    gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
+    v_uv = a_uv_pos + corner * a_uv_size;
+    v_color = a_color;
+}
+"#;
+
+const FRAG_SHADER_ES300: &str = r#"#version 300 es
+precision highp float;
+uniform sampler2D u_atlas;
+
+in vec2 v_uv;
+in vec4 v_color;
+
+out vec4 o_color;
+
+void main() {
+    float alpha = texture(u_atlas, v_uv).r;
+    o_color = vec4(v_color.rgb, v_color.a * alpha);
+}
+"#;
+
+/// Per-instance GPU quad descriptor (12 f32 = 48 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct QuadInstance {
+    pos: [f32; 2],
+    size: [f32; 2],
+    uv_pos: [f32; 2],
+    uv_size: [f32; 2],
+    color: [f32; 4],
+}
+
+/// Hardware-accelerated OpenGL 3.3 Core / GLES 3.0 renderer using a single R8 Glyph Atlas
+/// and instanced quad rendering (1 draw call per frame for panes, tabs, search bar, and text).
+pub struct GpuRenderer {
+    gl: glow::Context,
+    gl_context: PossiblyCurrentContext,
+    gl_surface: Surface<WindowSurface>,
+    program: glow::Program,
+    vao: glow::VertexArray,
+    instance_vbo: glow::Buffer,
+    atlas_tex: glow::Texture,
+    u_viewport: Option<glow::UniformLocation>,
+    font: FontAtlas,
+    atlas: GlyphAtlasPacker,
+    bg_instances: Vec<QuadInstance>,
+    fg_instances: Vec<QuadInstance>,
+    overlay_instances: Vec<QuadInstance>,
+    width: u32,
+    height: u32,
+    padding_x: u32,
+    padding_y: u32,
+    backend_label: &'static str,
+}
+
+impl GpuRenderer {
+    pub fn create_with_window(
+        event_loop: &ActiveEventLoop,
+        window_attrs: WindowAttributes,
+        options: &RendererOptions,
+        reject_software: bool,
+    ) -> Result<(Arc<Window>, Self), String> {
+        let template = ConfigTemplateBuilder::new()
+            .with_alpha_size(0)
+            .with_depth_size(0)
+            .with_stencil_size(0);
+
+        let display_builder = DisplayBuilder::new().with_window_attributes(Some(window_attrs));
+
+        let (window, gl_config) = display_builder
+            .build(event_loop, template, |configs| {
+                configs
+                    .reduce(|accum, config| {
+                        if config.num_samples() < accum.num_samples() {
+                            config
+                        } else {
+                            accum
+                        }
+                    })
+                    .unwrap()
+            })
+            .map_err(|e| format!("GL display/window build failed: {e}"))?;
+
+        let window =
+            window.ok_or_else(|| "GL display builder did not create a window".to_string())?;
+        let raw_window_handle = window
+            .window_handle()
+            .map_err(|e| format!("Failed to get raw window handle: {e}"))?
+            .as_raw();
+
+        let gl_display = gl_config.display();
+
+        let core_attrs = ContextAttributesBuilder::new()
+            .with_context_api(ContextApi::OpenGl(Some(Version::new(3, 3))))
+            .build(Some(raw_window_handle));
+        let gles_attrs = ContextAttributesBuilder::new()
+            .with_context_api(ContextApi::Gles(Some(Version::new(3, 0))))
+            .build(Some(raw_window_handle));
+
+        let (not_current_ctx, is_gles) = unsafe {
+            match gl_display.create_context(&gl_config, &core_attrs) {
+                Ok(ctx) => (ctx, false),
+                Err(_) => {
+                    let ctx = gl_display
+                        .create_context(&gl_config, &gles_attrs)
+                        .map_err(|e| format!("Failed to create OpenGL 3.3 / GLES 3.0 context: {e}"))?;
+                    (ctx, true)
+                }
+            }
+        };
+
+        let size = window.inner_size();
+        let width = size.width.max(1);
+        let height = size.height.max(1);
+
+        let surface_attrs = window
+            .build_surface_attributes(SurfaceAttributesBuilder::<WindowSurface>::new())
+            .map_err(|e| format!("Failed to build GL surface attributes: {e}"))?;
+
+        let gl_surface = unsafe {
+            gl_display
+                .create_window_surface(&gl_config, &surface_attrs)
+                .map_err(|e| format!("Failed to create GL window surface: {e}"))?
+        };
+
+        let gl_context = not_current_ctx
+            .make_current(&gl_surface)
+            .map_err(|e| format!("Failed to make GL context current: {e}"))?;
+
+        let _ = gl_surface.set_swap_interval(&gl_context, SwapInterval::Wait(NonZeroU32::new(1).unwrap()));
+
+        let gl = unsafe {
+            glow::Context::from_loader_function_cstr(|name| gl_display.get_proc_address(name))
+        };
+
+        let gl_renderer_str = unsafe { gl.get_parameter_string(glow::RENDERER) };
+        let gl_version_str = unsafe { gl.get_parameter_string(glow::VERSION) };
+
+        if reject_software {
+            let lower = gl_renderer_str.to_ascii_lowercase();
+            if lower.contains("llvmpipe")
+                || lower.contains("softpipe")
+                || lower.contains("swrast")
+                || lower.contains("lavapipe")
+            {
+                return Err(format!(
+                    "Detected software OpenGL renderer ({gl_renderer_str}); falling back to native CPU softbuffer"
+                ));
+            }
+        }
+
+        let (vert_src, frag_src) = if is_gles {
+            (VERT_SHADER_ES300, FRAG_SHADER_ES300)
+        } else {
+            (VERT_SHADER_330, FRAG_SHADER_330)
+        };
+
+        let (program, vao, instance_vbo, atlas_tex, u_viewport) =
+            unsafe { Self::init_gl_objects(&gl, vert_src, frag_src, width, height)? };
+
+        let font = FontAtlas::new(options.font_size, options.font_family.as_deref())?;
+        let atlas = GlyphAtlasPacker::new(ATLAS_SIZE);
+
+        let label: &'static str = Box::leak(
+            format!("GPU ({gl_renderer_str} | {gl_version_str})").into_boxed_str(),
+        );
+
+        let mut renderer = Self {
+            gl,
+            gl_context,
+            gl_surface,
+            program,
+            vao,
+            instance_vbo,
+            atlas_tex,
+            u_viewport,
+            font,
+            atlas,
+            bg_instances: Vec::with_capacity(4096),
+            fg_instances: Vec::with_capacity(4096),
+            overlay_instances: Vec::with_capacity(512),
+            width,
+            height,
+            padding_x: options.padding_x,
+            padding_y: options.padding_y,
+            backend_label: label,
+        };
+        renderer.clear_atlas_texture();
+
+        Ok((Arc::new(window), renderer))
+    }
+
+    unsafe fn init_gl_objects(
+        gl: &glow::Context,
+        vert_src: &str,
+        frag_src: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<
+        (
+            glow::Program,
+            glow::VertexArray,
+            glow::Buffer,
+            glow::Texture,
+            Option<glow::UniformLocation>,
+        ),
+        String,
+    > {
+        let program = gl
+            .create_program()
+            .map_err(|e| format!("gl.create_program failed: {e}"))?;
+
+        let vert = Self::compile_shader(gl, glow::VERTEX_SHADER, vert_src)?;
+        let frag = Self::compile_shader(gl, glow::FRAGMENT_SHADER, frag_src)?;
+        gl.attach_shader(program, vert);
+        gl.attach_shader(program, frag);
+        gl.link_program(program);
+        gl.delete_shader(vert);
+        gl.delete_shader(frag);
+
+        if !gl.get_program_link_status(program) {
+            let log = gl.get_program_info_log(program);
+            gl.delete_program(program);
+            return Err(format!("OpenGL shader link failed: {log}"));
+        }
+
+        let u_viewport = gl.get_uniform_location(program, "u_viewport");
+        let u_atlas = gl.get_uniform_location(program, "u_atlas");
+
+        gl.use_program(Some(program));
+        gl.uniform_1_i32(u_atlas.as_ref(), 0);
+
+        let vao = gl
+            .create_vertex_array()
+            .map_err(|e| format!("gl.create_vertex_array failed: {e}"))?;
+        let instance_vbo = gl
+            .create_buffer()
+            .map_err(|e| format!("gl.create_buffer failed: {e}"))?;
+
+        gl.bind_vertex_array(Some(vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(instance_vbo));
+
+        let stride = std::mem::size_of::<QuadInstance>() as i32;
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, stride, 0);
+        gl.vertex_attrib_divisor(0, 1);
+
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, stride, 8);
+        gl.vertex_attrib_divisor(1, 1);
+
+        gl.enable_vertex_attrib_array(2);
+        gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, stride, 16);
+        gl.vertex_attrib_divisor(2, 1);
+
+        gl.enable_vertex_attrib_array(3);
+        gl.vertex_attrib_pointer_f32(3, 2, glow::FLOAT, false, stride, 24);
+        gl.vertex_attrib_divisor(3, 1);
+
+        gl.enable_vertex_attrib_array(4);
+        gl.vertex_attrib_pointer_f32(4, 4, glow::FLOAT, false, stride, 32);
+        gl.vertex_attrib_divisor(4, 1);
+
+        let atlas_tex = gl
+            .create_texture()
+            .map_err(|e| format!("gl.create_texture failed: {e}"))?;
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(atlas_tex));
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+
+        gl.enable(glow::BLEND);
+        gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        gl.viewport(0, 0, width as i32, height as i32);
+
+        Ok((program, vao, instance_vbo, atlas_tex, u_viewport))
+    }
+
+    unsafe fn compile_shader(
+        gl: &glow::Context,
+        shader_type: u32,
+        source: &str,
+    ) -> Result<glow::Shader, String> {
+        let shader = gl
+            .create_shader(shader_type)
+            .map_err(|e| format!("gl.create_shader failed: {e}"))?;
+        gl.shader_source(shader, source);
+        gl.compile_shader(shader);
+        if !gl.get_shader_compile_status(shader) {
+            let log = gl.get_shader_info_log(shader);
+            gl.delete_shader(shader);
+            return Err(format!("OpenGL shader compile failed: {log}"));
+        }
+        Ok(shader)
+    }
+
+    fn clear_atlas_texture(&mut self) {
+        let sz = self.atlas.size() as i32;
+        let mut blank = vec![0u8; (sz * sz) as usize];
+        blank[0] = 255;
+        blank[1] = 255;
+        blank[sz as usize] = 255;
+        blank[sz as usize + 1] = 255;
+
+        unsafe {
+            self.gl.active_texture(glow::TEXTURE0);
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas_tex));
+            self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            self.gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::R8 as i32,
+                sz,
+                sz,
+                0,
+                glow::RED,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&blank)),
+            );
+        }
+        self.atlas.needs_full_clear = false;
+    }
+
+    #[inline]
+    fn rgb_to_f32(c: Rgb) -> [f32; 4] {
+        [
+            c.r as f32 / 255.0,
+            c.g as f32 / 255.0,
+            c.b as f32 / 255.0,
+            1.0,
+        ]
+    }
+
+    #[inline]
+    fn dim_rgb(c: Rgb) -> Rgb {
+        Rgb::new(
+            ((c.r as u16 * 2) / 3) as u8,
+            ((c.g as u16 * 2) / 3) as u8,
+            ((c.b as u16 * 2) / 3) as u8,
+        )
+    }
+
+    fn push_rect(
+        list: &mut Vec<QuadInstance>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        solid_uv: (f32, f32),
+        color: Rgb,
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        list.push(QuadInstance {
+            pos: [x, y],
+            size: [w, h],
+            uv_pos: [solid_uv.0, solid_uv.1],
+            uv_size: [0.0, 0.0],
+            color: Self::rgb_to_f32(color),
+        });
+    }
+
+    fn pack_and_upload_glyph(
+        &mut self,
+        ch: char,
+        bold: bool,
+        italic: bool,
+    ) -> crate::renderer::atlas::AtlasEntry {
+        let (entry, upload) = self.atlas.get_or_pack(&mut self.font, ch, bold, italic);
+        if self.atlas.needs_full_clear {
+            self.clear_atlas_texture();
+        }
+        if let Some(up) = upload {
+            unsafe {
+                self.gl.active_texture(glow::TEXTURE0);
+                self.gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas_tex));
+                self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                self.gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    up.x as i32,
+                    up.y as i32,
+                    up.width as i32,
+                    up.height as i32,
+                    glow::RED,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&up.pixels)),
+                );
+            }
+        }
+        entry
+    }
+
+    fn push_overlay_text(&mut self, x_start: u32, y_top: u32, max_x: u32, text: &str, fg: Rgb, bold: bool) {
+        let (cell_w, _) = self.font.cell_size();
+        let baseline = self.font.baseline();
+        let color = Self::rgb_to_f32(fg);
+        let mut cx = x_start;
+
+        for ch in text.chars() {
+            if cx + cell_w > max_x {
+                break;
+            }
+            if ch != ' ' {
+                let entry = self.pack_and_upload_glyph(ch, bold, false);
+                if entry.width > 0 && entry.height > 0 {
+                    let gx0 = cx as i32 + entry.xmin;
+                    let gy0 = y_top as i32 + baseline - entry.height as i32 - entry.ymin;
+                    self.overlay_instances.push(QuadInstance {
+                        pos: [gx0 as f32, gy0 as f32],
+                        size: [entry.width as f32, entry.height as f32],
+                        uv_pos: [entry.u0, entry.v0],
+                        uv_size: [entry.du, entry.dv],
+                        color,
+                    });
+                }
+            }
+            cx += cell_w;
+        }
+    }
+
+    fn enqueue_pane(&mut self, pane: &PaneRenderView<'_>, default_bg: Rgb, solid_uv: (f32, f32)) {
+        let term = pane.terminal;
+        let rect = pane.rect;
+        let (cell_w, cell_h) = self.font.cell_size();
+        let baseline = self.font.baseline();
+        let clip_right = (rect.x + rect.w).min(self.width);
+        let clip_bottom = (rect.y + rect.h).min(self.height);
+
+        let cursor = term.cursor();
+        let show_cursor = cursor.visible && term.scroll_offset() == 0;
+
+        for row in 0..term.rows() {
+            let cell_y = rect.y + self.padding_y + (row as u32) * cell_h;
+            if cell_y >= clip_bottom {
+                break;
+            }
+
+            for col in 0..term.cols() {
+                let cell_x = rect.x + self.padding_x + (col as u32) * cell_w;
+                if cell_x >= clip_right {
+                    break;
+                }
+
+                let cell = term.visible_cell(row, col);
+                if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+
+                let is_wide = cell.flags.contains(CellFlags::WIDE_CHAR);
+                let draw_w = (if is_wide { cell_w * 2 } else { cell_w })
+                    .min(clip_right.saturating_sub(cell_x));
+                let draw_h = cell_h.min(clip_bottom.saturating_sub(cell_y));
+
+                let mut fg_rgb = term.palette.resolve(cell.fg);
+                let mut bg_rgb = term.palette.resolve(cell.bg);
+
+                if cell.flags.contains(CellFlags::BOLD) {
+                    if let Color::Indexed(idx) = cell.fg {
+                        if idx < 8 {
+                            fg_rgb = term.palette.ansi[(idx + 8) as usize];
+                        }
+                    }
+                }
+                if cell.flags.contains(CellFlags::DIM) {
+                    fg_rgb = Self::dim_rgb(fg_rgb);
+                }
+                if cell.flags.contains(CellFlags::INVERSE) {
+                    std::mem::swap(&mut fg_rgb, &mut bg_rgb);
+                }
+
+                let is_selected = term.is_visible_cell_selected(row, col);
+                let search_hit = match_highlight_at(
+                    term,
+                    row,
+                    col,
+                    pane.search_matches,
+                    pane.current_match,
+                );
+                let is_cursor = show_cursor && row == cursor.row && col == cursor.col;
+
+                if is_cursor && pane.focused {
+                    bg_rgb = term.palette.cursor;
+                    fg_rgb = term.palette.default_bg;
+                } else if let Some(is_current) = search_hit {
+                    if is_current {
+                        bg_rgb = SEARCH_CURRENT_BG;
+                        fg_rgb = SEARCH_CURRENT_FG;
+                    } else {
+                        bg_rgb = SEARCH_MATCH_BG;
+                    }
+                } else if is_selected {
+                    bg_rgb = term.palette.selection_bg;
+                    fg_rgb = term.palette.selection_fg;
+                }
+
+                if bg_rgb != default_bg
+                    || (is_cursor && pane.focused)
+                    || is_selected
+                    || search_hit.is_some()
+                {
+                    Self::push_rect(
+                        &mut self.bg_instances,
+                        cell_x as f32,
+                        cell_y as f32,
+                        draw_w as f32,
+                        draw_h as f32,
+                        solid_uv,
+                        bg_rgb,
+                    );
+                }
+
+                // Hollow outline cursor on unfocused panes
+                if is_cursor && !pane.focused {
+                    let c = term.palette.cursor;
+                    Self::push_rect(&mut self.fg_instances, cell_x as f32, cell_y as f32, draw_w as f32, 1.0, solid_uv, c);
+                    Self::push_rect(&mut self.fg_instances, cell_x as f32, (cell_y + draw_h.saturating_sub(1)) as f32, draw_w as f32, 1.0, solid_uv, c);
+                    Self::push_rect(&mut self.fg_instances, cell_x as f32, cell_y as f32, 1.0, draw_h as f32, solid_uv, c);
+                    Self::push_rect(&mut self.fg_instances, (cell_x + draw_w.saturating_sub(1)) as f32, cell_y as f32, 1.0, draw_h as f32, solid_uv, c);
+                }
+
+                let fg_color = Self::rgb_to_f32(fg_rgb);
+
+                if cell.ch != ' ' && !cell.flags.contains(CellFlags::HIDDEN) {
+                    let bold = cell.flags.contains(CellFlags::BOLD);
+                    let italic = cell.flags.contains(CellFlags::ITALIC);
+                    let entry = self.pack_and_upload_glyph(cell.ch, bold, italic);
+
+                    if entry.width > 0 && entry.height > 0 {
+                        let gx0 = cell_x as i32 + entry.xmin;
+                        let gy0 = cell_y as i32 + baseline - entry.height as i32 - entry.ymin;
+                        self.fg_instances.push(QuadInstance {
+                            pos: [gx0 as f32, gy0 as f32],
+                            size: [entry.width as f32, entry.height as f32],
+                            uv_pos: [entry.u0, entry.v0],
+                            uv_size: [entry.du, entry.dv],
+                            color: fg_color,
+                        });
+                    }
+                }
+
+                if cell.flags.contains(CellFlags::UNDERLINE) || cell.link_id != 0 {
+                    let ul_y = (cell_y as i32 + baseline + 2)
+                        .clamp(rect.y as i32, clip_bottom as i32 - 1);
+                    Self::push_rect(&mut self.fg_instances, cell_x as f32, ul_y as f32, draw_w as f32, 1.0, solid_uv, fg_rgb);
+                }
+
+                if cell.flags.contains(CellFlags::STRIKETHROUGH) {
+                    let st_y = (cell_y + cell_h / 2).min(clip_bottom.saturating_sub(1));
+                    Self::push_rect(&mut self.fg_instances, cell_x as f32, st_y as f32, draw_w as f32, 1.0, solid_uv, fg_rgb);
+                }
+            }
+        }
+
+        let sb_len = term.scrollback_len();
+        if sb_len > 0 && term.scroll_offset() > 0 && rect.w > 6 && rect.h > 20 {
+            let total_lines = sb_len + term.rows();
+            let bar_h = ((term.rows() as f32 / total_lines as f32) * rect.h as f32)
+                .clamp(24.0, rect.h as f32);
+            let scroll_ratio = 1.0 - (term.scroll_offset() as f32 / sb_len as f32);
+            let bar_y = rect.y as f32 + (rect.h as f32 - bar_h) * scroll_ratio;
+            Self::push_rect(
+                &mut self.fg_instances,
+                clip_right.saturating_sub(5) as f32,
+                bar_y,
+                3.0,
+                bar_h,
+                solid_uv,
+                term.palette.cursor,
+            );
+        }
+    }
+
+    fn enqueue_tab_bar(
+        &mut self,
+        tabs: &[TabBarItem<'_>],
+        bar_h: u32,
+        palette: &Palette,
+        solid_uv: (f32, f32),
+    ) {
+        if tabs.len() <= 1 || bar_h == 0 {
+            return;
+        }
+        let fb_w = self.width;
+        let bar_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.06);
+        let active_bg = mix_rgb(palette.default_bg, palette.cursor, 0.22);
+        let divider_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.16);
+
+        Self::push_rect(&mut self.overlay_instances, 0.0, 0.0, fb_w as f32, bar_h as f32, solid_uv, bar_bg);
+        Self::push_rect(&mut self.overlay_instances, 0.0, bar_h.saturating_sub(1) as f32, fb_w as f32, 1.0, solid_uv, divider_bg);
+
+        let tab_w = (fb_w / tabs.len() as u32).max(1);
+        let (_, cell_h) = self.font.cell_size();
+        let text_y = bar_h.saturating_sub(cell_h) / 2;
+
+        for (i, tab) in tabs.iter().enumerate() {
+            let x0 = i as u32 * tab_w;
+            let w = if i + 1 == tabs.len() {
+                fb_w.saturating_sub(x0)
+            } else {
+                tab_w
+            };
+            if tab.active {
+                Self::push_rect(&mut self.overlay_instances, x0 as f32, 0.0, w as f32, bar_h.saturating_sub(1) as f32, solid_uv, active_bg);
+                Self::push_rect(&mut self.overlay_instances, x0 as f32, bar_h.saturating_sub(2) as f32, w as f32, 2.0, solid_uv, palette.cursor);
+            }
+            if i > 0 {
+                Self::push_rect(&mut self.overlay_instances, x0 as f32, 3.0, 1.0, bar_h.saturating_sub(6) as f32, solid_uv, divider_bg);
+            }
+
+            let label = format!(" {}: {} ", i + 1, tab.title);
+            let fg = if tab.active {
+                palette.default_fg
+            } else {
+                Self::dim_rgb(palette.default_fg)
+            };
+            self.push_overlay_text(x0 + 6, text_y, x0 + w.saturating_sub(6), &label, fg, tab.active);
+        }
+    }
+
+    fn enqueue_search_overlay(
+        &mut self,
+        search: &SearchOverlay<'_>,
+        palette: &Palette,
+        solid_uv: (f32, f32),
+    ) {
+        let (_, cell_h) = self.font.cell_size();
+        let bar_h = cell_h + 10;
+        let bar_w = self.width.min(420);
+        let x0 = self.width.saturating_sub(bar_w + 10);
+        let y0 = self.height.saturating_sub(bar_h + 10);
+
+        let bg = mix_rgb(palette.default_bg, palette.default_fg, 0.12);
+        let border = palette.cursor;
+        Self::push_rect(&mut self.overlay_instances, x0 as f32, y0 as f32, bar_w as f32, bar_h as f32, solid_uv, bg);
+        Self::push_rect(&mut self.overlay_instances, x0 as f32, y0 as f32, bar_w as f32, 1.0, solid_uv, border);
+        Self::push_rect(&mut self.overlay_instances, x0 as f32, (y0 + bar_h - 1) as f32, bar_w as f32, 1.0, solid_uv, border);
+        Self::push_rect(&mut self.overlay_instances, x0 as f32, y0 as f32, 1.0, bar_h as f32, solid_uv, border);
+        Self::push_rect(&mut self.overlay_instances, (x0 + bar_w - 1) as f32, y0 as f32, 1.0, bar_h as f32, solid_uv, border);
+
+        let count_str = if search.total_matches == 0 {
+            if search.query.is_empty() {
+                String::new()
+            } else {
+                " [0/0]".to_string()
+            }
+        } else {
+            format!(" [{}/{}]", search.current_match + 1, search.total_matches)
+        };
+        let text = format!("Find: {}_ {}", search.query, count_str);
+        self.push_overlay_text(
+            x0 + 8,
+            y0 + 5,
+            x0 + bar_w.saturating_sub(8),
+            &text,
+            palette.default_fg,
+            false,
+        );
+    }
+}
+
+impl Renderer for GpuRenderer {
+    fn backend_name(&self) -> &'static str {
+        self.backend_label
+    }
+
+    fn cell_size(&self) -> (u32, u32) {
+        self.font.cell_size()
+    }
+
+    fn padding(&self) -> (u32, u32) {
+        (self.padding_x, self.padding_y)
+    }
+
+    fn set_padding(&mut self, padding_x: u32, padding_y: u32) {
+        self.padding_x = padding_x;
+        self.padding_y = padding_y;
+    }
+
+    fn font_size(&self) -> f32 {
+        self.font.font_size()
+    }
+
+    fn set_font_size(&mut self, size: f32) {
+        let prev = self.font.font_size();
+        self.font.set_font_size(size);
+        if (self.font.font_size() - prev).abs() > 0.01 {
+            self.atlas.reset();
+        }
+    }
+
+    fn set_font_family(&mut self, family: Option<&str>) {
+        if let Ok(new_font) = FontAtlas::new(self.font.font_size(), family) {
+            self.font = new_font;
+            self.atlas.reset();
+        }
+    }
+
+    fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        self.width = w;
+        self.height = h;
+        self.gl_surface.resize(
+            &self.gl_context,
+            NonZeroU32::new(w).unwrap(),
+            NonZeroU32::new(h).unwrap(),
+        );
+        unsafe {
+            self.gl.viewport(0, 0, w as i32, h as i32);
+        }
+        Ok(())
+    }
+
+    fn render(&mut self, frame: &RenderFrame<'_>) -> Result<(), String> {
+        if self.atlas.needs_full_clear {
+            self.clear_atlas_texture();
+        }
+
+        let fb_w = self.width as f32;
+        let fb_h = self.height as f32;
+        let solid_uv = self.atlas.solid_uv();
+        let default_bg = frame.palette.default_bg;
+
+        self.bg_instances.clear();
+        self.fg_instances.clear();
+        self.overlay_instances.clear();
+
+        for pane in frame.panes {
+            self.enqueue_pane(pane, default_bg, solid_uv);
+        }
+
+        let divider_color = mix_rgb(frame.palette.default_bg, frame.palette.default_fg, 0.22);
+        for div in frame.dividers {
+            Self::push_rect(
+                &mut self.overlay_instances,
+                div.x as f32,
+                div.y as f32,
+                div.w as f32,
+                div.h as f32,
+                solid_uv,
+                divider_color,
+            );
+        }
+
+        if frame.panes.len() > 1 {
+            if let Some(focused) = frame.panes.iter().find(|p| p.focused) {
+                Self::push_rect(
+                    &mut self.overlay_instances,
+                    focused.rect.x as f32,
+                    focused.rect.y as f32,
+                    focused.rect.w as f32,
+                    2.0,
+                    solid_uv,
+                    frame.palette.cursor,
+                );
+            }
+        }
+
+        self.enqueue_tab_bar(frame.tabs, frame.tab_bar_height, frame.palette, solid_uv);
+
+        if let Some(ref search) = frame.search {
+            self.enqueue_search_overlay(search, frame.palette, solid_uv);
+        }
+
+        // Single ordered draw call: backgrounds -> glyphs/decorations -> chrome/overlays
+        self.bg_instances.extend_from_slice(&self.fg_instances);
+        self.bg_instances.extend_from_slice(&self.overlay_instances);
+
+        unsafe {
+            self.gl.clear_color(
+                default_bg.r as f32 / 255.0,
+                default_bg.g as f32 / 255.0,
+                default_bg.b as f32 / 255.0,
+                1.0,
+            );
+            self.gl.clear(glow::COLOR_BUFFER_BIT);
+
+            if !self.bg_instances.is_empty() {
+                self.gl.use_program(Some(self.program));
+                self.gl.uniform_2_f32(self.u_viewport.as_ref(), fb_w, fb_h);
+                self.gl.active_texture(glow::TEXTURE0);
+                self.gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas_tex));
+                self.gl.bind_vertex_array(Some(self.vao));
+                self.gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
+
+                let byte_len = self.bg_instances.len() * std::mem::size_of::<QuadInstance>();
+                let raw_bytes = std::slice::from_raw_parts(
+                    self.bg_instances.as_ptr() as *const u8,
+                    byte_len,
+                );
+                self.gl
+                    .buffer_data_u8_slice(glow::ARRAY_BUFFER, raw_bytes, glow::STREAM_DRAW);
+
+                self.gl
+                    .draw_arrays_instanced(glow::TRIANGLES, 0, 6, self.bg_instances.len() as i32);
+            }
+        }
+
+        self.gl_surface
+            .swap_buffers(&self.gl_context)
+            .map_err(|e| format!("Failed to swap GL buffers: {e}"))
+    }
+}
+
+impl Drop for GpuRenderer {
+    fn drop(&mut self) {
+        unsafe {
+            self.gl.delete_texture(self.atlas_tex);
+            self.gl.delete_buffer(self.instance_vbo);
+            self.gl.delete_vertex_array(self.vao);
+            self.gl.delete_program(self.program);
+        }
+    }
+}
