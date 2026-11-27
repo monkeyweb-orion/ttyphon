@@ -6,8 +6,7 @@ description = "A Linux terminal emulator built from scratch in Rust with hybrid 
 
 [dependencies]
 arboard = { version = "3", features = ["wayland-data-control"] }
-fontdb = "0.24"
-fontdue = "0.9"
+cosmic-text = "0.19"
 glow = "0.18"
 glutin = "0.32"
 glutin-winit = "0.5"

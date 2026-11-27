@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{FromRawFd, RawFd};
+use std::time::Duration;
 
 /// Linux/POSIX Pseudo-Terminal (PTY) managing a child shell process.
 pub struct Pty {
@@ -12,6 +14,9 @@ pub struct Pty {
 impl Pty {
     /// Opens a new POSIX PTY pair, forks, configures the controlling terminal,
     /// and executes the target shell (or `$SHELL` / `/bin/sh`).
+    ///
+    /// All heap allocations and environment preparation happen strictly *before* `fork()`
+    /// so the child only executes async-signal-safe POSIX syscalls (`execvpe`).
     pub fn spawn(
         cols: u16,
         rows: u16,
@@ -24,19 +29,31 @@ impl Pty {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/bin/sh".to_string());
 
-        let shell_cstr = CString::new(shell_path.clone())
+        let shell_cstr = CString::new(shell_path)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid shell path"))?;
-        let term_key = CString::new("TERM").unwrap();
-        let term_val = CString::new("xterm-256color").unwrap();
-        let colorterm_key = CString::new("COLORTERM").unwrap();
-        let colorterm_val = CString::new("truecolor").unwrap();
-        let term_program_key = CString::new("TERM_PROGRAM").unwrap();
-        let term_program_val = CString::new("ttyphon").unwrap();
-        let sock_key = CString::new("TTYPHON_SOCKET").unwrap();
-        let sock_val = ipc_socket_path.and_then(|s| CString::new(s).ok());
+
+        // Build child environment completely before fork() (async-signal-safe in multi-threaded apps)
+        let mut env_map: BTreeMap<String, String> = std::env::vars().collect();
+        env_map.insert("TERM".to_string(), "xterm-256color".to_string());
+        env_map.insert("COLORTERM".to_string(), "truecolor".to_string());
+        env_map.insert("TERM_PROGRAM".to_string(), "ttyphon".to_string());
+        if let Some(sock) = ipc_socket_path {
+            env_map.insert("TTYPHON_SOCKET".to_string(), sock.to_string());
+        } else {
+            env_map.remove("TTYPHON_SOCKET");
+        }
+
+        let env_cstrings: Vec<CString> = env_map
+            .into_iter()
+            .filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok())
+            .collect();
+        let mut env_ptrs: Vec<*const libc::c_char> =
+            env_cstrings.iter().map(|s| s.as_ptr()).collect();
+        env_ptrs.push(std::ptr::null());
 
         // 1. Open master PTY device
-        let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        let master_fd =
+            unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
         if master_fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -68,7 +85,7 @@ impl Pty {
             libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws);
         }
 
-        // 5. Fork child process
+        // 5. Fork child process (only async-signal-safe calls allowed in child!)
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             let err = io::Error::last_os_error();
@@ -81,21 +98,17 @@ impl Pty {
             unsafe {
                 libc::close(master_fd);
 
-                // Create a new session and detach from parent's controlling terminal
                 if libc::setsid() < 0 {
                     libc::_exit(1);
                 }
 
-                // Open the slave PTY
                 let slave_fd = libc::open(slave_cstr.as_ptr(), libc::O_RDWR);
                 if slave_fd < 0 {
                     libc::_exit(1);
                 }
 
-                // Set slave PTY as the controlling terminal for this session
                 libc::ioctl(slave_fd, libc::TIOCSCTTY, 0);
 
-                // Bind stdin, stdout, stderr to the slave PTY
                 libc::dup2(slave_fd, libc::STDIN_FILENO);
                 libc::dup2(slave_fd, libc::STDOUT_FILENO);
                 libc::dup2(slave_fd, libc::STDERR_FILENO);
@@ -103,24 +116,17 @@ impl Pty {
                     libc::close(slave_fd);
                 }
 
-                // Configure terminal environment variables
-                libc::setenv(term_key.as_ptr(), term_val.as_ptr(), 1);
-                libc::setenv(colorterm_key.as_ptr(), colorterm_val.as_ptr(), 1);
-                libc::setenv(term_program_key.as_ptr(), term_program_val.as_ptr(), 1);
-                if let Some(ref sv) = sock_val {
-                    libc::setenv(sock_key.as_ptr(), sv.as_ptr(), 1);
-                }
-
-                // Exec the shell
                 let argv = [shell_cstr.as_ptr(), std::ptr::null()];
-                libc::execvp(shell_cstr.as_ptr(), argv.as_ptr());
+                libc::execvpe(shell_cstr.as_ptr(), argv.as_ptr(), env_ptrs.as_ptr());
 
-                // Only reached if execvp failed
                 libc::_exit(127);
             }
         }
 
         // === Parent process ===
+        // Keep env_cstrings alive strictly until after fork() returns
+        drop(env_cstrings);
+
         Ok(Self {
             master_fd,
             child_pid: pid,
@@ -159,7 +165,13 @@ impl Pty {
     }
 
     /// Notifies the kernel and child process group of a terminal resize (triggers SIGWINCH).
-    pub fn resize(&self, cols: u16, rows: u16, pixel_width: u16, pixel_height: u16) -> io::Result<()> {
+    pub fn resize(
+        &self,
+        cols: u16,
+        rows: u16,
+        pixel_width: u16,
+        pixel_height: u16,
+    ) -> io::Result<()> {
         let ws = libc::winsize {
             ws_row: rows.max(1),
             ws_col: cols.max(1),
@@ -202,11 +214,26 @@ impl Write for &Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
+        let pid = self.child_pid;
         unsafe {
             libc::close(self.master_fd);
-            libc::kill(self.child_pid, libc::SIGHUP);
-            let mut status: libc::c_int = 0;
-            libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
+            libc::kill(pid, libc::SIGHUP);
         }
+        // Reap the child shell asynchronously so closing tabs/splits never leaks zombie processes
+        std::thread::spawn(move || {
+            for _ in 0..20 {
+                let mut status: libc::c_int = 0;
+                let res = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+                if res != 0 {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let mut status: libc::c_int = 0;
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, &mut status, 0);
+            }
+        });
     }
 }

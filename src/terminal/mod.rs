@@ -15,6 +15,10 @@ const DEFAULT_MAX_SCROLLBACK: usize = 10_000;
 const MAX_COMMAND_BLOCKS: usize = 500;
 const MAX_STORED_LINKS: usize = 4_096;
 const MAX_KITTY_STACK: usize = 16;
+const MAX_PENDING_RESPONSES: usize = 64;
+const MAX_PENDING_NOTIFICATIONS: usize = 8;
+/// Maximum OSC 52 base64 input size (~1 MB decoded) to prevent memory/clipboard abuse.
+const MAX_OSC52_BASE64_BYTES: usize = 1_400_000;
 
 /// Single case-insensitive search match in absolute scrollback + grid coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -381,11 +385,37 @@ impl Terminal {
         self.modes.kitty_keyboard_flags = top;
     }
 
+    fn push_response(&mut self, bytes: Vec<u8>) {
+        if self.responses.len() < MAX_PENDING_RESPONSES {
+            self.responses.push(bytes);
+        }
+    }
+
+    fn push_notification(&mut self, title: String, body: String) {
+        if self.notifications.len() >= MAX_PENDING_NOTIFICATIONS {
+            return;
+        }
+        let clean = |s: &str, max_len: usize| -> String {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .take(max_len)
+                .collect()
+        };
+        let t = clean(&title, 120);
+        let b = clean(&body, 512);
+        if !b.is_empty() {
+            self.notifications.push(TerminalNotification { title: t, body: b });
+        }
+    }
+
     fn register_hyperlink(&mut self, uri: &str) -> u32 {
+        // Reject control chars/whitespace and disallow `file://` to prevent deceptive local file launch
+        if uri.len() > 2048 || uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return 0;
+        }
         let lower = uri.to_ascii_lowercase();
         if !(lower.starts_with("http://")
             || lower.starts_with("https://")
-            || lower.starts_with("file://")
             || lower.starts_with("mailto:"))
         {
             return 0;
@@ -1062,7 +1092,7 @@ impl Perform for Terminal {
                 let next_tab = ((self.cursor.col / 8) + 1) * 8;
                 self.cursor.col = next_tab.min(self.cols - 1);
             }
-            0x0A | 0x0B | 0x0C => self.line_feed(),
+            0x0A..=0x0C => self.line_feed(),
             0x0D => {
                 self.cursor.pending_wrap = false;
                 self.cursor.col = 0;
@@ -1116,7 +1146,7 @@ impl Perform for Terminal {
         if action == 'u' {
             if is_private {
                 let resp = format!("\x1b[?{}u", self.modes.kitty_keyboard_flags);
-                self.responses.push(resp.into_bytes());
+                self.push_response(resp.into_bytes());
                 return;
             }
             if intermediates.contains(&b'>') {
@@ -1405,15 +1435,13 @@ impl Perform for Terminal {
                 let mode = Self::param_raw(params, 0, 0);
                 if mode == 6 {
                     let resp = format!("\x1b[{};{}R", self.cursor.row + 1, self.cursor.col + 1);
-                    self.responses.push(resp.into_bytes());
+                    self.push_response(resp.into_bytes());
                 } else if mode == 5 {
-                    self.responses.push(b"\x1b[0n".to_vec());
+                    self.push_response(b"\x1b[0n".to_vec());
                 }
             }
-            'c' => {
-                if intermediates.is_empty() {
-                    self.responses.push(b"\x1b[?62;c".to_vec());
-                }
+            'c' if intermediates.is_empty() => {
+                self.push_response(b"\x1b[?62;c".to_vec());
             }
             _ => {}
         }
@@ -1451,22 +1479,20 @@ impl Perform for Terminal {
                 }
             }
             b"9" => {
-                // OSC 9 ; message — Desktop notification
+                // OSC 9 ; message — Desktop notification (capped & sanitized)
                 if let Ok(body) = std::str::from_utf8(params[1]) {
-                    if !body.is_empty() {
-                        self.notifications.push(TerminalNotification {
-                            title: self.title.clone(),
-                            body: body.to_string(),
-                        });
-                    }
+                    let title = self.title.clone();
+                    self.push_notification(title, body.to_string());
                 }
             }
             b"52" if params.len() >= 3 => {
-                // OSC 52 ; <selection> ; <base64-data> (write to clipboard; '?' query ignored for security)
-                if params[2] != b"?" {
+                // OSC 52 ; <selection> ; <base64-data> (size-limited; '?' query ignored for security)
+                if params[2] != b"?" && params[2].len() <= MAX_OSC52_BASE64_BYTES {
                     if let Some(decoded) = decode_base64(params[2]) {
                         if let Ok(text) = String::from_utf8(decoded) {
-                            self.clipboard_writes.push(text);
+                            if self.clipboard_writes.len() < 4 {
+                                self.clipboard_writes.push(text);
+                            }
                         }
                     }
                 }
@@ -1528,10 +1554,7 @@ impl Perform for Terminal {
                     std::str::from_utf8(params[2]),
                     std::str::from_utf8(params[3]),
                 ) {
-                    self.notifications.push(TerminalNotification {
-                        title: title.to_string(),
-                        body: body.to_string(),
-                    });
+                    self.push_notification(title.to_string(), body.to_string());
                 }
             }
             _ => {}
@@ -1782,11 +1805,13 @@ mod tests {
         assert_eq!(snap.exit_code, Some(0));
         assert_eq!(snap.cwd.as_deref(), Some("/home/fernando/Projects"));
 
-        // OSC 8 hyperlink
+        // OSC 8 hyperlink (https allowed; file:// rejected for security)
         term.process_bytes(b"\x1b]8;;https://rust-lang.org\x07Rust\x1b]8;;\x07");
         assert_eq!(
             term.hyperlink_at(2, 1).as_deref(),
             Some("https://rust-lang.org")
         );
+        term.process_bytes(b"\x1b]8;;file:///etc/passwd\x07Bad\x1b]8;;\x07");
+        assert_eq!(term.hyperlink_at(2, 5), None);
     }
 }

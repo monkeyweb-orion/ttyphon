@@ -1,6 +1,7 @@
-use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::cmp::Reverse;
+use std::fs::{self, DirBuilder};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender};
@@ -9,6 +10,9 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Hard upper bound per IPC JSON request line to prevent OOM DoS from malformed clients.
+pub const MAX_IPC_REQUEST_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcRequest {
@@ -72,7 +76,7 @@ impl IpcServer {
     where
         F: Fn(IncomingIpc) -> bool + Send + 'static,
     {
-        let socket_path = default_socket_path();
+        let socket_path = secure_socket_path()?;
         if socket_path.exists() {
             let _ = fs::remove_file(&socket_path);
         }
@@ -94,12 +98,15 @@ impl IpcServer {
 
                 let mut line = String::new();
                 let read_res = {
-                    let mut reader = BufReader::new(&stream);
-                    reader.read_line(&mut line)
+                    let mut limited = BufReader::new(&stream).take((MAX_IPC_REQUEST_BYTES + 1) as u64);
+                    limited.read_line(&mut line)
                 };
 
                 let response = match read_res {
                     Ok(0) => continue,
+                    Ok(_) if line.len() > MAX_IPC_REQUEST_BYTES => {
+                        IpcResponse::err("IPC request exceeds 64 KB size limit")
+                    }
                     Ok(_) => match serde_json::from_str::<IpcRequest>(line.trim()) {
                         Ok(request) => {
                             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -136,33 +143,69 @@ impl Drop for IpcServer {
     }
 }
 
-pub fn default_socket_path() -> PathBuf {
-    let pid = std::process::id();
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if !runtime_dir.is_empty() {
-            return PathBuf::from(runtime_dir).join(format!("ttyphon-{pid}.sock"));
-        }
-    }
-    let uid = unsafe { libc::getuid() };
-    PathBuf::from(format!("/tmp/ttyphon-{uid}-{pid}.sock"))
+fn current_uid() -> u32 {
+    unsafe { libc::getuid() }
 }
 
-/// Discovers a running `ttyphon` IPC socket via `$TTYPHON_SOCKET` or runtime directory scan.
+fn is_owned_by_current_user(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.uid() == current_uid())
+        .unwrap_or(false)
+}
+
+/// Ensures the socket lives inside a private `0700` user-owned directory (eliminating TOCTOU races in `/tmp`).
+fn secure_socket_path() -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    let uid = current_uid();
+
+    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+        if !runtime_dir.is_empty() {
+            let dir = PathBuf::from(runtime_dir);
+            if let Ok(meta) = fs::metadata(&dir) {
+                if meta.is_dir() && meta.uid() == uid && (meta.mode() & 0o077) == 0 {
+                    return Ok(dir.join(format!("ttyphon-{pid}.sock")));
+                }
+            }
+        }
+    }
+
+    // Fallback: create a strictly owner-only 0700 directory under /tmp
+    let dir = PathBuf::from(format!("/tmp/ttyphon-{uid}"));
+    if !dir.exists() {
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("Failed to create private IPC directory {}: {e}", dir.display()))?;
+    }
+    let meta = fs::symlink_metadata(&dir)
+        .map_err(|e| format!("Failed to stat IPC directory {}: {e}", dir.display()))?;
+    if !meta.is_dir() || meta.uid() != uid {
+        return Err(format!(
+            "Refusing to use insecure IPC directory {}",
+            dir.display()
+        ));
+    }
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    Ok(dir.join(format!("ttyphon-{pid}.sock")))
+}
+
+/// Discovers a running `ttyphon` IPC socket owned by the current UID.
 pub fn discover_active_socket() -> Option<PathBuf> {
     if let Ok(env_sock) = std::env::var("TTYPHON_SOCKET") {
         let p = PathBuf::from(env_sock);
-        if p.exists() && UnixStream::connect(&p).is_ok() {
+        if p.exists() && is_owned_by_current_user(&p) && UnixStream::connect(&p).is_ok() {
             return Some(p);
         }
     }
 
+    let uid = current_uid();
     let mut dirs = Vec::new();
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
         if !runtime_dir.is_empty() {
             dirs.push(PathBuf::from(runtime_dir));
         }
     }
-    dirs.push(PathBuf::from("/tmp"));
+    dirs.push(PathBuf::from(format!("/tmp/ttyphon-{uid}")));
 
     let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
     for dir in dirs {
@@ -176,24 +219,31 @@ pub fn discover_active_socket() -> Option<PathBuf> {
             };
             if name.starts_with("ttyphon-") && name.ends_with(".sock") {
                 if let Ok(meta) = entry.metadata() {
-                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                    candidates.push((mtime, path));
+                    if meta.uid() == uid {
+                        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                        candidates.push((mtime, path));
+                    }
                 }
             }
         }
     }
 
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, path) in candidates {
-        if UnixStream::connect(&path).is_ok() {
-            return Some(path);
-        }
-    }
-    None
+    candidates.sort_by_key(|b| Reverse(b.0));
+    candidates
+        .into_iter()
+        .map(|(_, path)| path)
+        .find(|path| UnixStream::connect(path).is_ok())
 }
 
 /// Sends a single JSON IPC request to a running `ttyphon` instance and returns its response.
 pub fn send_ipc_request(socket_path: &Path, request: &IpcRequest) -> Result<IpcResponse, String> {
+    if !is_owned_by_current_user(socket_path) {
+        return Err(format!(
+            "Refusing to connect to socket not owned by current user: {}",
+            socket_path.display()
+        ));
+    }
+
     let mut stream = UnixStream::connect(socket_path)
         .map_err(|e| format!("Cannot connect to ttyphon socket {}: {e}", socket_path.display()))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -204,7 +254,7 @@ pub fn send_ipc_request(socket_path: &Path, request: &IpcRequest) -> Result<IpcR
     stream.flush().map_err(|e| e.to_string())?;
 
     let mut line = String::new();
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream).take((1024 * 1024) as u64);
     reader
         .read_line(&mut line)
         .map_err(|e| format!("Failed reading IPC response: {e}"))?;
@@ -288,5 +338,30 @@ mod tests {
         assert!(shell_integration_script("zsh").unwrap().contains("133;D"));
         assert!(shell_integration_script("fish").unwrap().contains("133;A"));
         assert!(shell_integration_script("unknown").is_none());
+    }
+
+    #[test]
+    fn ipc_server_sets_0600_and_rejects_oversized_payload() {
+        let server = IpcServer::start(|incoming| {
+            let _ = incoming.reply_tx.send(IpcResponse::ok(serde_json::json!({"pong": true})));
+            true
+        })
+        .expect("start IPC server");
+
+        let meta = fs::metadata(server.socket_path()).expect("stat socket");
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!(meta.uid(), current_uid());
+
+        // Oversized payload > 64 KB must be rejected safely
+        let mut stream = UnixStream::connect(server.socket_path()).expect("connect");
+        let giant = "a".repeat(MAX_IPC_REQUEST_BYTES + 256);
+        let _ = writeln!(stream, "{giant}");
+        let _ = stream.flush();
+
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply).expect("read reply");
+        let resp: IpcResponse = serde_json::from_str(reply.trim()).expect("valid json");
+        assert!(!resp.ok);
+        assert!(resp.error.unwrap_or_default().contains("64 KB"));
     }
 }

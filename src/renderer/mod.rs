@@ -8,6 +8,8 @@ use std::sync::Arc;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes};
 
+use crate::menu::MenuRenderData;
+use crate::preferences::PreferencesRenderData;
 use crate::terminal::cell::Rgb;
 use crate::terminal::palette::Palette;
 use crate::terminal::{SearchMatch, Terminal};
@@ -46,6 +48,7 @@ pub struct TabBarItem<'a> {
 }
 
 pub struct SearchOverlay<'a> {
+    pub prompt: &'a str,
     pub query: &'a str,
     pub current_match: usize,
     pub total_matches: usize,
@@ -55,20 +58,25 @@ pub struct RenderFrame<'a> {
     pub panes: &'a [PaneRenderView<'a>],
     pub dividers: &'a [Rect],
     pub tabs: &'a [TabBarItem<'a>],
+    pub tab_bar_y: u32,
     pub tab_bar_height: u32,
+    pub menu: Option<&'a MenuRenderData>,
+    pub preferences: Option<&'a PreferencesRenderData>,
     pub search: Option<SearchOverlay<'a>>,
     pub palette: &'a Palette,
 }
 
 /// Abstract renderer trait decoupling terminal emulation from graphics backends.
 pub trait Renderer {
-    fn backend_name(&self) -> &'static str;
+    fn backend_name(&self) -> &str;
     fn cell_size(&self) -> (u32, u32);
     fn padding(&self) -> (u32, u32);
     fn set_padding(&mut self, padding_x: u32, padding_y: u32);
     fn font_size(&self) -> f32;
     fn set_font_size(&mut self, size: f32);
+    fn set_scale_factor(&mut self, scale_factor: f32);
     fn set_font_family(&mut self, family: Option<&str>);
+    fn list_monospace_families(&self) -> Vec<String>;
     fn resize(&mut self, width: u32, height: u32) -> Result<(), String>;
     fn render(&mut self, frame: &RenderFrame<'_>) -> Result<(), String>;
 }
@@ -90,6 +98,7 @@ pub fn compute_grid_size(
 }
 
 /// Maps window pixel coordinates `(x, y)` inside a pane `rect` to a grid cell `(col, row)`.
+#[allow(clippy::too_many_arguments)]
 pub fn pixel_to_cell_in_rect(
     x: f64,
     y: f64,

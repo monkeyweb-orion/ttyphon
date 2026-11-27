@@ -13,6 +13,8 @@ use raw_window_handle::HasWindowHandle;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes};
 
+use crate::menu::{MenuEntry, MenuRenderData};
+use crate::preferences::PreferencesRenderData;
 use crate::renderer::atlas::{GlyphAtlasPacker, ATLAS_SIZE};
 use crate::renderer::font::FontAtlas;
 use crate::renderer::{
@@ -61,8 +63,7 @@ in vec4 v_color;
 out vec4 o_color;
 
 void main() {
-    float alpha = texture(u_atlas, v_uv).r;
-    o_color = vec4(v_color.rgb, v_color.a * alpha);
+    o_color = texture(u_atlas, v_uv) * v_color;
 }
 "#;
 
@@ -107,8 +108,7 @@ in vec4 v_color;
 out vec4 o_color;
 
 void main() {
-    float alpha = texture(u_atlas, v_uv).r;
-    o_color = vec4(v_color.rgb, v_color.a * alpha);
+    o_color = texture(u_atlas, v_uv) * v_color;
 }
 "#;
 
@@ -143,7 +143,7 @@ pub struct GpuRenderer {
     height: u32,
     padding_x: u32,
     padding_y: u32,
-    backend_label: &'static str,
+    backend_label: String,
 }
 
 impl GpuRenderer {
@@ -251,12 +251,11 @@ impl GpuRenderer {
         let (program, vao, instance_vbo, atlas_tex, u_viewport) =
             unsafe { Self::init_gl_objects(&gl, vert_src, frag_src, width, height)? };
 
-        let font = FontAtlas::new(options.font_size, options.font_family.as_deref())?;
+        let scale = window.scale_factor() as f32;
+        let font = FontAtlas::new(options.font_size, options.font_family.as_deref(), scale)?;
         let atlas = GlyphAtlasPacker::new(ATLAS_SIZE);
 
-        let label: &'static str = Box::leak(
-            format!("GPU ({gl_renderer_str} | {gl_version_str})").into_boxed_str(),
-        );
+        let label = format!("GPU ({gl_renderer_str} | {gl_version_str})");
 
         let mut renderer = Self {
             gl,
@@ -391,12 +390,15 @@ impl GpuRenderer {
     }
 
     fn clear_atlas_texture(&mut self) {
-        let sz = self.atlas.size() as i32;
-        let mut blank = vec![0u8; (sz * sz) as usize];
-        blank[0] = 255;
-        blank[1] = 255;
-        blank[sz as usize] = 255;
-        blank[sz as usize + 1] = 255;
+        let sz = self.atlas.size() as usize;
+        let mut blank = vec![0u8; sz * sz * 4];
+        // Solid 2x2 white RGBA block at (0, 0) for untextured rectangles
+        for y in 0..2 {
+            for x in 0..2 {
+                let p = (y * sz + x) * 4;
+                blank[p..p + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
 
         unsafe {
             self.gl.active_texture(glow::TEXTURE0);
@@ -405,11 +407,11 @@ impl GpuRenderer {
             self.gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::R8 as i32,
-                sz,
-                sz,
+                glow::RGBA8 as i32,
+                sz as i32,
+                sz as i32,
                 0,
-                glow::RED,
+                glow::RGBA,
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(Some(&blank)),
             );
@@ -479,9 +481,9 @@ impl GpuRenderer {
                     up.y as i32,
                     up.width as i32,
                     up.height as i32,
-                    glow::RED,
+                    glow::RGBA,
                     glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(&up.pixels)),
+                    glow::PixelUnpackData::Slice(Some(&up.rgba_pixels)),
                 );
             }
         }
@@ -501,14 +503,19 @@ impl GpuRenderer {
             if ch != ' ' {
                 let entry = self.pack_and_upload_glyph(ch, bold, false);
                 if entry.width > 0 && entry.height > 0 {
-                    let gx0 = cx as i32 + entry.xmin;
-                    let gy0 = y_top as i32 + baseline - entry.height as i32 - entry.ymin;
+                    let gx0 = cx as i32 + entry.left;
+                    let gy0 = y_top as i32 + baseline - entry.top;
+                    let tint = if entry.is_color {
+                        [1.0, 1.0, 1.0, 1.0]
+                    } else {
+                        color
+                    };
                     self.overlay_instances.push(QuadInstance {
                         pos: [gx0 as f32, gy0 as f32],
                         size: [entry.width as f32, entry.height as f32],
                         uv_pos: [entry.u0, entry.v0],
                         uv_size: [entry.du, entry.dv],
-                        color,
+                        color: tint,
                     });
                 }
             }
@@ -624,14 +631,19 @@ impl GpuRenderer {
                     let entry = self.pack_and_upload_glyph(cell.ch, bold, italic);
 
                     if entry.width > 0 && entry.height > 0 {
-                        let gx0 = cell_x as i32 + entry.xmin;
-                        let gy0 = cell_y as i32 + baseline - entry.height as i32 - entry.ymin;
+                        let gx0 = cell_x as i32 + entry.left;
+                        let gy0 = cell_y as i32 + baseline - entry.top;
+                        let tint = if entry.is_color {
+                            [1.0, 1.0, 1.0, 1.0]
+                        } else {
+                            fg_color
+                        };
                         self.fg_instances.push(QuadInstance {
                             pos: [gx0 as f32, gy0 as f32],
                             size: [entry.width as f32, entry.height as f32],
                             uv_pos: [entry.u0, entry.v0],
                             uv_size: [entry.du, entry.dv],
-                            color: fg_color,
+                            color: tint,
                         });
                     }
                 }
@@ -671,6 +683,7 @@ impl GpuRenderer {
     fn enqueue_tab_bar(
         &mut self,
         tabs: &[TabBarItem<'_>],
+        y_offset: u32,
         bar_h: u32,
         palette: &Palette,
         solid_uv: (f32, f32),
@@ -683,12 +696,12 @@ impl GpuRenderer {
         let active_bg = mix_rgb(palette.default_bg, palette.cursor, 0.22);
         let divider_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.16);
 
-        Self::push_rect(&mut self.overlay_instances, 0.0, 0.0, fb_w as f32, bar_h as f32, solid_uv, bar_bg);
-        Self::push_rect(&mut self.overlay_instances, 0.0, bar_h.saturating_sub(1) as f32, fb_w as f32, 1.0, solid_uv, divider_bg);
+        Self::push_rect(&mut self.overlay_instances, 0.0, y_offset as f32, fb_w as f32, bar_h as f32, solid_uv, bar_bg);
+        Self::push_rect(&mut self.overlay_instances, 0.0, (y_offset + bar_h.saturating_sub(1)) as f32, fb_w as f32, 1.0, solid_uv, divider_bg);
 
         let tab_w = (fb_w / tabs.len() as u32).max(1);
         let (_, cell_h) = self.font.cell_size();
-        let text_y = bar_h.saturating_sub(cell_h) / 2;
+        let text_y = y_offset + bar_h.saturating_sub(cell_h) / 2;
 
         for (i, tab) in tabs.iter().enumerate() {
             let x0 = i as u32 * tab_w;
@@ -698,11 +711,11 @@ impl GpuRenderer {
                 tab_w
             };
             if tab.active {
-                Self::push_rect(&mut self.overlay_instances, x0 as f32, 0.0, w as f32, bar_h.saturating_sub(1) as f32, solid_uv, active_bg);
-                Self::push_rect(&mut self.overlay_instances, x0 as f32, bar_h.saturating_sub(2) as f32, w as f32, 2.0, solid_uv, palette.cursor);
+                Self::push_rect(&mut self.overlay_instances, x0 as f32, y_offset as f32, w as f32, bar_h.saturating_sub(1) as f32, solid_uv, active_bg);
+                Self::push_rect(&mut self.overlay_instances, x0 as f32, (y_offset + bar_h.saturating_sub(2)) as f32, w as f32, 2.0, solid_uv, palette.cursor);
             }
             if i > 0 {
-                Self::push_rect(&mut self.overlay_instances, x0 as f32, 3.0, 1.0, bar_h.saturating_sub(6) as f32, solid_uv, divider_bg);
+                Self::push_rect(&mut self.overlay_instances, x0 as f32, (y_offset + 3) as f32, 1.0, bar_h.saturating_sub(6) as f32, solid_uv, divider_bg);
             }
 
             let label = format!(" {}: {} ", i + 1, tab.title);
@@ -713,6 +726,259 @@ impl GpuRenderer {
             };
             self.push_overlay_text(x0 + 6, text_y, x0 + w.saturating_sub(6), &label, fg, tab.active);
         }
+    }
+
+    fn enqueue_menu(
+        &mut self,
+        menu: &MenuRenderData,
+        palette: &Palette,
+        solid_uv: (f32, f32),
+    ) {
+        let fb_w = self.width;
+        let (cell_w, cell_h) = self.font.cell_size();
+        let bar_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.04);
+        let hover_bg = mix_rgb(palette.default_bg, palette.cursor, 0.28);
+        let border_col = mix_rgb(palette.default_bg, palette.default_fg, 0.22);
+
+        if menu.bar_height > 0 {
+            Self::push_rect(&mut self.overlay_instances, 0.0, 0.0, fb_w as f32, menu.bar_height as f32, solid_uv, bar_bg);
+            Self::push_rect(&mut self.overlay_instances, 0.0, menu.bar_height.saturating_sub(1) as f32, fb_w as f32, 1.0, solid_uv, border_col);
+
+            let text_y = menu.bar_height.saturating_sub(cell_h) / 2;
+            for btn in &menu.bar_buttons {
+                if btn.open || btn.hovered {
+                    Self::push_rect(
+                        &mut self.overlay_instances,
+                        btn.rect.x as f32,
+                        btn.rect.y as f32,
+                        btn.rect.w as f32,
+                        btn.rect.h as f32,
+                        solid_uv,
+                        hover_bg,
+                    );
+                }
+                self.push_overlay_text(
+                    btn.rect.x + 9,
+                    text_y,
+                    btn.rect.x + btn.rect.w,
+                    btn.title,
+                    palette.default_fg,
+                    btn.open,
+                );
+            }
+
+            if menu.ipc_enabled {
+                let badge = "IPC/MCP ON";
+                let bw = badge.len() as u32 * cell_w + 12;
+                let bx = fb_w.saturating_sub(bw + 6);
+                Self::push_rect(
+                    &mut self.overlay_instances,
+                    bx as f32,
+                    3.0,
+                    bw as f32,
+                    menu.bar_height.saturating_sub(6) as f32,
+                    solid_uv,
+                    mix_rgb(palette.default_bg, palette.cursor, 0.20),
+                );
+                self.push_overlay_text(bx + 6, text_y, bx + bw, badge, palette.cursor, true);
+            }
+        }
+
+        if let Some(ref popup) = menu.popup {
+            let r = popup.rect;
+            let shadow = mix_rgb(palette.default_bg, Rgb::new(0, 0, 0), 0.65);
+            let popup_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.08);
+            let sep_col = mix_rgb(palette.default_bg, palette.default_fg, 0.20);
+            let dim_fg = Self::dim_rgb(palette.default_fg);
+
+            Self::push_rect(&mut self.overlay_instances, (r.x + 3) as f32, (r.y + 3) as f32, r.w as f32, r.h as f32, solid_uv, shadow);
+            Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, r.w as f32, r.h as f32, solid_uv, popup_bg);
+            Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, r.w as f32, 1.0, solid_uv, border_col);
+            Self::push_rect(&mut self.overlay_instances, r.x as f32, (r.y + r.h.saturating_sub(1)) as f32, r.w as f32, 1.0, solid_uv, border_col);
+            Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, 1.0, r.h as f32, solid_uv, border_col);
+            Self::push_rect(&mut self.overlay_instances, (r.x + r.w.saturating_sub(1)) as f32, r.y as f32, 1.0, r.h as f32, solid_uv, border_col);
+
+            for row in &popup.rows {
+                match row.entry {
+                    MenuEntry::Separator => {
+                        let sy = row.rect.y + row.rect.h / 2;
+                        Self::push_rect(
+                            &mut self.overlay_instances,
+                            (row.rect.x + 6) as f32,
+                            sy as f32,
+                            row.rect.w.saturating_sub(12) as f32,
+                            1.0,
+                            solid_uv,
+                            sep_col,
+                        );
+                    }
+                    MenuEntry::Item {
+                        label, shortcut, ..
+                    } => {
+                        if row.hovered {
+                            Self::push_rect(
+                                &mut self.overlay_instances,
+                                row.rect.x as f32,
+                                row.rect.y as f32,
+                                row.rect.w as f32,
+                                row.rect.h as f32,
+                                solid_uv,
+                                hover_bg,
+                            );
+                        }
+                        let ty = row.rect.y + row.rect.h.saturating_sub(cell_h) / 2;
+                        self.push_overlay_text(
+                            row.rect.x + 9,
+                            ty,
+                            row.rect.x + row.rect.w.saturating_sub(8),
+                            label,
+                            palette.default_fg,
+                            row.hovered,
+                        );
+                        if !shortcut.is_empty() {
+                            let sw = shortcut.chars().count() as u32 * cell_w;
+                            let sx = (row.rect.x + row.rect.w).saturating_sub(sw + 9);
+                            self.push_overlay_text(
+                                sx,
+                                ty,
+                                row.rect.x + row.rect.w.saturating_sub(4),
+                                shortcut,
+                                if row.hovered { palette.default_fg } else { dim_fg },
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn enqueue_preferences(
+        &mut self,
+        prefs: &PreferencesRenderData,
+        palette: &Palette,
+        solid_uv: (f32, f32),
+    ) {
+        let (cell_w, cell_h) = self.font.cell_size();
+        let r = prefs.rect;
+        let shadow = mix_rgb(palette.default_bg, Rgb::new(0, 0, 0), 0.70);
+        let panel_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.07);
+        let header_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.12);
+        let row_sel_bg = mix_rgb(palette.default_bg, palette.cursor, 0.24);
+        let row_hov_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.11);
+        let btn_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.14);
+        let border = palette.cursor;
+        let hairline = mix_rgb(palette.default_bg, palette.default_fg, 0.20);
+
+        Self::push_rect(&mut self.overlay_instances, (r.x + 5) as f32, (r.y + 5) as f32, r.w as f32, r.h as f32, solid_uv, shadow);
+        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, r.w as f32, r.h as f32, solid_uv, panel_bg);
+
+        let header_h = cell_h + 18;
+        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, r.w as f32, header_h as f32, solid_uv, header_bg);
+        Self::push_rect(&mut self.overlay_instances, r.x as f32, (r.y + header_h) as f32, r.w as f32, 1.0, solid_uv, hairline);
+        self.push_overlay_text(
+            r.x + 14,
+            r.y + header_h.saturating_sub(cell_h) / 2,
+            r.x + r.w.saturating_sub(14),
+            prefs.title,
+            palette.default_fg,
+            true,
+        );
+
+        for row in &prefs.rows {
+            if row.selected {
+                Self::push_rect(&mut self.overlay_instances, row.rect.x as f32, row.rect.y as f32, row.rect.w as f32, row.rect.h as f32, solid_uv, row_sel_bg);
+            } else if row.hovered {
+                Self::push_rect(&mut self.overlay_instances, row.rect.x as f32, row.rect.y as f32, row.rect.w as f32, row.rect.h as f32, solid_uv, row_hov_bg);
+            }
+
+            let ty = row.rect.y + row.rect.h.saturating_sub(cell_h) / 2;
+            self.push_overlay_text(
+                row.rect.x + 8,
+                ty,
+                row.left_btn.x.saturating_sub(6),
+                row.label,
+                palette.default_fg,
+                row.selected,
+            );
+
+            Self::push_rect(&mut self.overlay_instances, row.left_btn.x as f32, row.left_btn.y as f32, row.left_btn.w as f32, row.left_btn.h as f32, solid_uv, btn_bg);
+            Self::push_rect(&mut self.overlay_instances, row.right_btn.x as f32, row.right_btn.y as f32, row.right_btn.w as f32, row.right_btn.h as f32, solid_uv, btn_bg);
+            self.push_overlay_text(
+                row.left_btn.x + row.left_btn.w.saturating_sub(cell_w) / 2,
+                ty,
+                row.left_btn.x + row.left_btn.w,
+                "<",
+                palette.default_fg,
+                true,
+            );
+            self.push_overlay_text(
+                row.right_btn.x + row.right_btn.w.saturating_sub(cell_w) / 2,
+                ty,
+                row.right_btn.x + row.right_btn.w,
+                ">",
+                palette.default_fg,
+                true,
+            );
+
+            let val_x0 = row.left_btn.x + row.left_btn.w + 6;
+            let val_max = row.right_btn.x.saturating_sub(6);
+            let val_w = (row.value.chars().count() as u32 * cell_w).min(val_max.saturating_sub(val_x0));
+            let val_cx = val_x0 + val_max.saturating_sub(val_x0 + val_w) / 2;
+            self.push_overlay_text(val_cx, ty, val_max, &row.value, palette.cursor, row.selected);
+        }
+
+        if let Some(ref msg) = prefs.status_msg {
+            let sy = prefs.save_btn.y + prefs.save_btn.h.saturating_sub(cell_h) / 2;
+            self.push_overlay_text(
+                r.x + 14,
+                sy,
+                prefs.save_btn.x.saturating_sub(10),
+                msg,
+                palette.ansi[2],
+                false,
+            );
+        }
+
+        let save_bg = if prefs.save_hovered {
+            palette.cursor
+        } else {
+            mix_rgb(palette.default_bg, palette.cursor, 0.35)
+        };
+        let save_fg = if prefs.save_hovered {
+            palette.default_bg
+        } else {
+            palette.default_fg
+        };
+        Self::push_rect(&mut self.overlay_instances, prefs.save_btn.x as f32, prefs.save_btn.y as f32, prefs.save_btn.w as f32, prefs.save_btn.h as f32, solid_uv, save_bg);
+        let save_label = prefs.save_label;
+        let slw = save_label.chars().count() as u32 * cell_w;
+        self.push_overlay_text(
+            prefs.save_btn.x + prefs.save_btn.w.saturating_sub(slw) / 2,
+            prefs.save_btn.y + prefs.save_btn.h.saturating_sub(cell_h) / 2,
+            prefs.save_btn.x + prefs.save_btn.w,
+            save_label,
+            save_fg,
+            true,
+        );
+
+        let close_bg = if prefs.close_hovered { row_sel_bg } else { btn_bg };
+        Self::push_rect(&mut self.overlay_instances, prefs.close_btn.x as f32, prefs.close_btn.y as f32, prefs.close_btn.w as f32, prefs.close_btn.h as f32, solid_uv, close_bg);
+        let close_label = prefs.close_label;
+        let clw = close_label.chars().count() as u32 * cell_w;
+        self.push_overlay_text(
+            prefs.close_btn.x + prefs.close_btn.w.saturating_sub(clw) / 2,
+            prefs.close_btn.y + prefs.close_btn.h.saturating_sub(cell_h) / 2,
+            prefs.close_btn.x + prefs.close_btn.w,
+            close_label,
+            palette.default_fg,
+            false,
+        );
+
+        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, r.w as f32, 1.0, solid_uv, border);
+        Self::push_rect(&mut self.overlay_instances, r.x as f32, (r.y + r.h.saturating_sub(1)) as f32, r.w as f32, 1.0, solid_uv, border);
+        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, 1.0, r.h as f32, solid_uv, border);
+        Self::push_rect(&mut self.overlay_instances, (r.x + r.w.saturating_sub(1)) as f32, r.y as f32, 1.0, r.h as f32, solid_uv, border);
     }
 
     fn enqueue_search_overlay(
@@ -744,7 +1010,7 @@ impl GpuRenderer {
         } else {
             format!(" [{}/{}]", search.current_match + 1, search.total_matches)
         };
-        let text = format!("Find: {}_ {}", search.query, count_str);
+        let text = format!("{}: {}_ {}", search.prompt, search.query, count_str);
         self.push_overlay_text(
             x0 + 8,
             y0 + 5,
@@ -757,8 +1023,8 @@ impl GpuRenderer {
 }
 
 impl Renderer for GpuRenderer {
-    fn backend_name(&self) -> &'static str {
-        self.backend_label
+    fn backend_name(&self) -> &str {
+        &self.backend_label
     }
 
     fn cell_size(&self) -> (u32, u32) {
@@ -779,18 +1045,24 @@ impl Renderer for GpuRenderer {
     }
 
     fn set_font_size(&mut self, size: f32) {
-        let prev = self.font.font_size();
-        self.font.set_font_size(size);
-        if (self.font.font_size() - prev).abs() > 0.01 {
+        if self.font.set_font_size(size) {
+            self.atlas.reset();
+        }
+    }
+
+    fn set_scale_factor(&mut self, scale_factor: f32) {
+        if self.font.set_scale_factor(scale_factor) {
             self.atlas.reset();
         }
     }
 
     fn set_font_family(&mut self, family: Option<&str>) {
-        if let Ok(new_font) = FontAtlas::new(self.font.font_size(), family) {
-            self.font = new_font;
-            self.atlas.reset();
-        }
+        self.font.set_font_family(family);
+        self.atlas.reset();
+    }
+
+    fn list_monospace_families(&self) -> Vec<String> {
+        self.font.list_monospace_families()
     }
 
     fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
@@ -854,10 +1126,24 @@ impl Renderer for GpuRenderer {
             }
         }
 
-        self.enqueue_tab_bar(frame.tabs, frame.tab_bar_height, frame.palette, solid_uv);
+        self.enqueue_tab_bar(
+            frame.tabs,
+            frame.tab_bar_y,
+            frame.tab_bar_height,
+            frame.palette,
+            solid_uv,
+        );
 
         if let Some(ref search) = frame.search {
             self.enqueue_search_overlay(search, frame.palette, solid_uv);
+        }
+
+        if let Some(menu) = frame.menu {
+            self.enqueue_menu(menu, frame.palette, solid_uv);
+        }
+
+        if let Some(prefs) = frame.preferences {
+            self.enqueue_preferences(prefs, frame.palette, solid_uv);
         }
 
         // Single ordered draw call: backgrounds -> glyphs/decorations -> chrome/overlays

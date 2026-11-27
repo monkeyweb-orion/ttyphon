@@ -1,8 +1,11 @@
 mod clipboard;
 mod config;
+mod i18n;
 mod input;
 mod ipc;
 mod mcp;
+mod menu;
+mod preferences;
 mod pty;
 mod renderer;
 mod terminal;
@@ -26,11 +29,14 @@ use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use crate::clipboard::{encode_paste, ClipboardManager};
 use crate::config::{Config, DEFAULT_CONFIG_TOML};
+use crate::i18n::Locale;
 use crate::input::{encode_mouse_event, mouse_button_code, translate_key, InputAction};
 use crate::ipc::{
     discover_active_socket, send_ipc_request, shell_integration_script, IncomingIpc, IpcRequest,
     IpcResponse, IpcServer,
 };
+use crate::menu::{MenuAction, MenuClickResult, MenuState, MENU_CATEGORY_COUNT};
+use crate::preferences::{PrefOutcome, PreferencesState};
 use crate::pty::Pty;
 use crate::renderer::{
     compute_grid_size, create_window_and_renderer, pixel_to_cell_in_rect, PaneRenderView,
@@ -45,6 +51,7 @@ use crate::workspace::{Pane, PaneId, Rect, SplitDirection, Workspace};
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
 const CONFIG_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const SYNC_OUTPUT_MAX_WAIT: Duration = Duration::from_millis(100);
+const NOTIFICATION_COOLDOWN: Duration = Duration::from_millis(1500);
 
 #[derive(Debug)]
 enum AppEvent {
@@ -60,6 +67,7 @@ struct CliOverrides {
     font_size: Option<f32>,
     renderer_pref: Option<RendererPreference>,
     ipc_enabled: Option<bool>,
+    language: Option<String>,
 }
 
 impl CliOverrides {
@@ -70,6 +78,7 @@ impl CliOverrides {
         let mut font_size = None;
         let mut renderer_pref = None;
         let mut ipc_enabled = None;
+        let mut language = None;
         let mut mcp_mode = false;
         let mut explicit_socket: Option<PathBuf> = None;
         let mut ipc_call_json: Option<String> = None;
@@ -115,6 +124,9 @@ impl CliOverrides {
                 }
                 "--cpu" => renderer_pref = Some(RendererPreference::Cpu),
                 "--gpu" => renderer_pref = Some(RendererPreference::Gpu),
+                "--lang" => {
+                    language = args.next();
+                }
                 "--help" | "-h" => {
                     println!(
                         "ttyphon - Linux terminal emulator in Rust\n\
@@ -125,6 +137,7 @@ impl CliOverrides {
                                --shell-integration <SH>   Print OSC 133/7 snippet (bash|zsh|fish)\n\
                            -e, --shell <PATH>             Shell executable to run (default: $SHELL)\n\
                                --font-size <PX>           Font size in pixels (default: 15)\n\
+                               --lang <CODE>              UI language (auto|pt-BR|en-US|es-ES|fr-FR|de-DE)\n\
                                --gpu                      Force OpenGL GPU renderer\n\
                                --cpu                      Force CPU softbuffer renderer\n\
                                --ipc                      Enable local Unix socket IPC (0600)\n\
@@ -178,6 +191,7 @@ impl CliOverrides {
             font_size,
             renderer_pref,
             ipc_enabled,
+            language,
         }
     }
 
@@ -206,6 +220,9 @@ impl CliOverrides {
         if let Some(ipc) = self.ipc_enabled {
             cfg.ipc.enabled = ipc;
         }
+        if let Some(ref lang) = self.language {
+            cfg.window.language = lang.clone();
+        }
     }
 }
 
@@ -230,6 +247,7 @@ struct App {
     cli: CliOverrides,
     config: Config,
     config_path: Option<PathBuf>,
+    locale: Locale,
     palette: Palette,
     proxy: EventLoopProxy<AppEvent>,
     clipboard: ClipboardManager,
@@ -237,15 +255,18 @@ struct App {
     renderer: Option<Box<dyn Renderer>>,
     ipc_server: Option<IpcServer>,
     workspace: Workspace,
+    menu: MenuState,
+    preferences: PreferencesState,
     search: SearchState,
     modifiers: ModifiersState,
 
-    // Synchronized output (?2026) redraw batching
+    // Synchronized output (?2026) redraw batching & notification rate limit
     sync_started_at: Option<Instant>,
+    last_notification_at: Option<Instant>,
 
     // Pointer / selection / mouse tracking state
     cursor_px: (f64, f64),
-    cursor_is_pointer: bool,
+    cursor_icon: CursorIcon,
     selecting_pane: Option<PaneId>,
     active_mouse_button: Option<u8>,
     last_reported_cell: Option<(usize, usize)>,
@@ -261,11 +282,14 @@ impl App {
         config_path: Option<PathBuf>,
         proxy: EventLoopProxy<AppEvent>,
     ) -> Self {
+        let locale = Locale::resolve(&config.window.language);
         let palette = config.build_palette();
+        let show_menu_bar = config.window.show_menu_bar;
         Self {
             cli,
             config,
             config_path,
+            locale,
             palette,
             proxy,
             clipboard: ClipboardManager::new(),
@@ -273,11 +297,14 @@ impl App {
             renderer: None,
             ipc_server: None,
             workspace: Workspace::new(),
+            menu: MenuState::new(show_menu_bar),
+            preferences: PreferencesState::default(),
             search: SearchState::default(),
             modifiers: ModifiersState::empty(),
             sync_started_at: None,
+            last_notification_at: None,
             cursor_px: (0.0, 0.0),
-            cursor_is_pointer: false,
+            cursor_icon: CursorIcon::Text,
             selecting_pane: None,
             active_mouse_button: None,
             last_reported_cell: None,
@@ -285,6 +312,15 @@ impl App {
             last_click_cell: None,
             click_count: 0,
         }
+    }
+
+    fn menu_bar_height(&self) -> u32 {
+        let cell_h = self
+            .renderer
+            .as_ref()
+            .map(|r| r.cell_size().1)
+            .unwrap_or(16);
+        self.menu.bar_height(cell_h)
     }
 
     fn tab_bar_height(&self) -> u32 {
@@ -299,17 +335,20 @@ impl App {
         cell_h + 10
     }
 
-    fn workspace_bounds(&self) -> Rect {
-        let (w, h) = self
-            .window
+    fn window_size_px(&self) -> (u32, u32) {
+        self.window
             .as_ref()
             .map(|win| {
                 let s = win.inner_size();
                 (s.width.max(1), s.height.max(1))
             })
-            .unwrap_or((self.config.window.width, self.config.window.height));
-        let bar_h = self.tab_bar_height();
-        Rect::new(0, bar_h, w, h.saturating_sub(bar_h).max(1))
+            .unwrap_or((self.config.window.width, self.config.window.height))
+    }
+
+    fn workspace_bounds(&self) -> Rect {
+        let (w, h) = self.window_size_px();
+        let top = self.menu_bar_height() + self.tab_bar_height();
+        Rect::new(0, top, w, h.saturating_sub(top).max(1))
     }
 
     fn start_ipc_if_enabled(&mut self) {
@@ -451,10 +490,20 @@ impl App {
     }
 
     fn update_window_title(&self) {
-        if let (Some(ref window), Some(pane)) = (self.window.as_ref(), self.workspace.active_pane())
-        {
+        if let (Some(window), Some(pane)) = (self.window.as_ref(), self.workspace.active_pane()) {
             window.set_title(&pane.terminal.title);
         }
+    }
+
+    fn emit_desktop_notification(&mut self, title: &str, body: &str) {
+        let now = Instant::now();
+        if let Some(last) = self.last_notification_at {
+            if now.duration_since(last) < NOTIFICATION_COOLDOWN {
+                return;
+            }
+        }
+        self.last_notification_at = Some(now);
+        send_desktop_notification(title, body);
     }
 
     fn hit_test_pane(&self, px: f64, py: f64) -> Option<(PaneId, Rect)> {
@@ -493,16 +542,323 @@ impl App {
     }
 
     fn update_cursor_icon(&mut self) {
-        let want_pointer = self.modifiers.control_key() && self.hyperlink_under_cursor().is_some();
-        if want_pointer != self.cursor_is_pointer {
-            self.cursor_is_pointer = want_pointer;
+        let top_chrome = (self.menu_bar_height() + self.tab_bar_height()) as f64;
+        let desired =
+            if self.preferences.open || self.menu.is_popup_open() || self.cursor_px.1 < top_chrome {
+                CursorIcon::Default
+            } else if self.modifiers.control_key() && self.hyperlink_under_cursor().is_some() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Text
+            };
+        if desired != self.cursor_icon {
+            self.cursor_icon = desired;
             if let Some(ref window) = self.window {
-                window.set_cursor(if want_pointer {
-                    CursorIcon::Pointer
-                } else {
-                    CursorIcon::Text
-                });
+                window.set_cursor(desired);
             }
+        }
+    }
+
+    fn open_preferences(&mut self) {
+        self.menu.close_popups();
+        self.search.clear();
+        let fonts = self
+            .renderer
+            .as_ref()
+            .map(|r| r.list_monospace_families())
+            .unwrap_or_default();
+        self.preferences.open_with_fonts(fonts);
+        self.update_cursor_icon();
+        self.request_redraw();
+    }
+
+    fn apply_live_preferences(&mut self) {
+        self.locale = Locale::resolve(&self.config.window.language);
+        let new_palette = self.config.build_palette();
+        self.palette = new_palette.clone();
+        for pane in self.workspace.panes.values_mut() {
+            pane.terminal.palette = new_palette.clone();
+            pane.terminal.set_max_scrollback(self.config.terminal.scrollback);
+            pane.terminal.dirty = true;
+        }
+
+        self.menu.show_bar = self.config.window.show_menu_bar;
+
+        if let Some(ref mut renderer) = self.renderer {
+            renderer.set_padding(self.config.window.padding_x, self.config.window.padding_y);
+            renderer.set_font_size(self.config.font.size);
+            renderer.set_font_family(self.config.font_family_override());
+        }
+
+        if self.config.ipc.enabled {
+            self.start_ipc_if_enabled();
+        } else if self.ipc_server.is_some() {
+            self.ipc_server = None;
+            eprintln!("ttyphon IPC socket stopped");
+        }
+
+        self.sync_all_panes_to_layout();
+        self.request_redraw();
+    }
+
+    fn save_preferences(&mut self) {
+        let s = self.locale.strings();
+        match self.config.save(self.config_path.as_deref()) {
+            Ok(path) => {
+                self.preferences.status_msg = Some(s.msg_saved_toml.to_string());
+                eprintln!("ttyphon: preferences saved to {}", path.display());
+            }
+            Err(err) => {
+                self.preferences.status_msg = Some(format!("{}: {err}", s.msg_error_prefix));
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn handle_preferences_key(&mut self, event: &KeyEvent) {
+        let ctrl = self.modifiers.control_key();
+        if ctrl {
+            if let Key::Character(ref s) = event.logical_key {
+                if s.eq_ignore_ascii_case("s") {
+                    self.save_preferences();
+                    return;
+                }
+            }
+        }
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.preferences.close();
+                self.update_cursor_icon();
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                self.preferences.move_selection(1);
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                self.preferences.move_selection(-1);
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::ArrowLeft)
+                if self.preferences.adjust_selected(-1, &mut self.config)
+                    == PrefOutcome::ConfigChanged =>
+            {
+                self.apply_live_preferences();
+            }
+            Key::Named(NamedKey::ArrowRight)
+            | Key::Named(NamedKey::Enter)
+            | Key::Named(NamedKey::Space)
+                if self.preferences.adjust_selected(1, &mut self.config)
+                    == PrefOutcome::ConfigChanged =>
+            {
+                self.apply_live_preferences();
+            }
+            _ => {}
+        }
+    }
+
+    fn execute_menu_action(&mut self, action: MenuAction, event_loop: &ActiveEventLoop) {
+        match action {
+            MenuAction::NewTab => {
+                let bounds = self.workspace_bounds();
+                let (cell_w, cell_h) = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| r.cell_size())
+                    .unwrap_or((8, 16));
+                let (pad_x, pad_y) = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| r.padding())
+                    .unwrap_or((8, 8));
+                let (cols, rows) =
+                    compute_grid_size(bounds.w, bounds.h, cell_w, cell_h, pad_x, pad_y);
+                if let Ok(pane) = self.spawn_pane(cols, rows) {
+                    self.workspace.add_tab(pane);
+                    self.search.clear();
+                    self.sync_all_panes_to_layout();
+                    self.update_window_title();
+                    self.request_redraw();
+                }
+            }
+            MenuAction::SplitHorizontal => {
+                if let Ok(pane) = self.spawn_pane(80, 24) {
+                    if self
+                        .workspace
+                        .split_active_pane(pane, SplitDirection::Horizontal)
+                    {
+                        self.search.clear();
+                        self.sync_all_panes_to_layout();
+                        self.update_window_title();
+                        self.request_redraw();
+                    }
+                }
+            }
+            MenuAction::SplitVertical => {
+                if let Ok(pane) = self.spawn_pane(80, 24) {
+                    if self
+                        .workspace
+                        .split_active_pane(pane, SplitDirection::Vertical)
+                    {
+                        self.search.clear();
+                        self.sync_all_panes_to_layout();
+                        self.update_window_title();
+                        self.request_redraw();
+                    }
+                }
+            }
+            MenuAction::ClosePane => {
+                if let Some(active_id) = self.workspace.active_pane_id() {
+                    let empty = self.workspace.remove_pane(active_id);
+                    if empty {
+                        event_loop.exit();
+                        return;
+                    }
+                    self.search.clear();
+                    self.sync_all_panes_to_layout();
+                    self.update_window_title();
+                    self.request_redraw();
+                }
+            }
+            MenuAction::Quit => {
+                event_loop.exit();
+            }
+            MenuAction::Copy => {
+                let selected = self
+                    .workspace
+                    .active_pane()
+                    .and_then(|p| p.terminal.selected_text());
+                if let Some(text) = selected {
+                    self.clipboard.set_clipboard(&text);
+                    self.clipboard.set_primary(&text);
+                }
+            }
+            MenuAction::Paste => {
+                if let Some(text) = self.clipboard.get_clipboard() {
+                    self.paste_text(&text);
+                }
+            }
+            MenuAction::CopyLastCommand => {
+                let snapshot = self
+                    .workspace
+                    .active_pane()
+                    .and_then(|p| p.terminal.last_command_snapshot());
+                if let Some(snap) = snapshot {
+                    let mut formatted = format!("$ {}\n{}", snap.command, snap.output);
+                    if let Some(code) = snap.exit_code {
+                        formatted.push_str(&format!("\n[exit code: {code}]"));
+                    }
+                    self.clipboard.set_clipboard(&formatted);
+                    self.clipboard.set_primary(&formatted);
+                }
+            }
+            MenuAction::ToggleSearch => {
+                self.search.active = !self.search.active;
+                if self.search.active {
+                    self.search.query.clear();
+                    self.search.matches.clear();
+                    self.search.current_idx = 0;
+                }
+                self.request_redraw();
+            }
+            MenuAction::ClearScreen => {
+                if let Some(pane) = self.workspace.active_pane_mut() {
+                    pane.terminal.reset_viewport();
+                    let _ = pane.pty.write_all(b"\x0c");
+                }
+                self.request_redraw();
+            }
+            MenuAction::ZoomIn => {
+                if let Some(ref mut renderer) = self.renderer {
+                    let next = renderer.font_size() + 1.5;
+                    renderer.set_font_size(next);
+                }
+                self.sync_all_panes_to_layout();
+                self.request_redraw();
+            }
+            MenuAction::ZoomOut => {
+                if let Some(ref mut renderer) = self.renderer {
+                    let next = renderer.font_size() - 1.5;
+                    renderer.set_font_size(next);
+                }
+                self.sync_all_panes_to_layout();
+                self.request_redraw();
+            }
+            MenuAction::ZoomReset => {
+                if let Some(ref mut renderer) = self.renderer {
+                    renderer.set_font_size(self.config.font.size);
+                }
+                self.sync_all_panes_to_layout();
+                self.request_redraw();
+            }
+            MenuAction::ToggleMenuBar => {
+                self.menu.show_bar = !self.menu.show_bar;
+                self.menu.close_popups();
+                self.sync_all_panes_to_layout();
+                self.request_redraw();
+            }
+            MenuAction::ResetTerminal => {
+                if let Some(pane) = self.workspace.active_pane_mut() {
+                    pane.terminal.process_bytes(b"\x1bc");
+                }
+                self.request_redraw();
+            }
+            MenuAction::ToggleIpc => {
+                if self.ipc_server.is_some() {
+                    self.ipc_server = None;
+                    self.config.ipc.enabled = false;
+                    eprintln!("ttyphon IPC socket stopped");
+                } else {
+                    self.config.ipc.enabled = true;
+                    self.start_ipc_if_enabled();
+                }
+                self.request_redraw();
+            }
+            MenuAction::OpenPreferences => {
+                self.open_preferences();
+            }
+        }
+    }
+
+    fn handle_menu_key(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
+        let s = self.locale.strings();
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.menu.close_popups();
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                self.menu.move_selection(s, 1);
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                self.menu.move_selection(s, -1);
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                if let Some(idx) = self.menu.open_bar_idx {
+                    self.menu.open_bar_idx = Some((idx + 1) % MENU_CATEGORY_COUNT);
+                    self.menu.hovered_popup_idx = None;
+                    self.request_redraw();
+                }
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                if let Some(idx) = self.menu.open_bar_idx {
+                    self.menu.open_bar_idx =
+                        Some((idx + MENU_CATEGORY_COUNT - 1) % MENU_CATEGORY_COUNT);
+                    self.menu.hovered_popup_idx = None;
+                    self.request_redraw();
+                }
+            }
+            Key::Named(NamedKey::Enter) => {
+                if let Some(action) = self.menu.activate_selected(s) {
+                    self.execute_menu_action(action, event_loop);
+                } else {
+                    self.menu.close_popups();
+                    self.request_redraw();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -708,7 +1064,7 @@ impl App {
                 let Some(pane) = self.workspace.panes.get_mut(&pid) else {
                     return IpcResponse::err(format!("Pane {pid} not found"));
                 };
-                // Strip control newlines unless execute is explicitly allowed
+                // Sanitize control characters unless execute is explicitly allowed
                 let payload = if execute {
                     let mut s = text;
                     if !s.ends_with('\r') && !s.ends_with('\n') {
@@ -716,7 +1072,13 @@ impl App {
                     }
                     s.replace('\n', "\r")
                 } else {
-                    text.replace(['\r', '\n'], " ")
+                    text.chars()
+                        .map(|c| match c {
+                            '\r' | '\n' => ' ',
+                            _ => c,
+                        })
+                        .filter(|&c| !c.is_control() || c == '\t')
+                        .collect()
                 };
                 if let Err(err) = pane.pty.write_all(payload.as_bytes()) {
                     return IpcResponse::err(format!("Failed writing to PTY: {err}"));
@@ -773,7 +1135,7 @@ impl App {
             "notify" => {
                 let title = req.title.unwrap_or_else(|| "ttyphon".to_string());
                 let body = req.body.unwrap_or_default();
-                send_desktop_notification(&title, &body);
+                self.emit_desktop_notification(&title, &body);
                 IpcResponse::ok(json!({ "notified": true }))
             }
             other => IpcResponse::err(format!("Unknown IPC method: {other}")),
@@ -787,6 +1149,7 @@ impl App {
         let size_changed = (new_cfg.font.size - self.config.font.size).abs() > 0.01;
         let padding_changed = new_cfg.window.padding_x != self.config.window.padding_x
             || new_cfg.window.padding_y != self.config.window.padding_y;
+        let menu_bar_changed = new_cfg.window.show_menu_bar != self.config.window.show_menu_bar;
 
         let new_palette = new_cfg.build_palette();
         self.palette = new_palette.clone();
@@ -808,11 +1171,16 @@ impl App {
             }
         }
 
+        if menu_bar_changed {
+            self.menu.show_bar = new_cfg.window.show_menu_bar;
+            self.menu.close_popups();
+        }
+        self.locale = Locale::resolve(&new_cfg.window.language);
         self.config = new_cfg;
         if self.config.ipc.enabled {
             self.start_ipc_if_enabled();
         }
-        if size_changed || padding_changed || family_changed {
+        if size_changed || padding_changed || family_changed || menu_bar_changed {
             self.sync_all_panes_to_layout();
         }
         eprintln!("ttyphon: config hot-reloaded");
@@ -827,23 +1195,58 @@ impl App {
 }
 
 fn open_url(url: &str) {
-    let _ = Command::new("xdg-open")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let lower = url.to_ascii_lowercase();
+    if url.len() > 2048
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !(lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("mailto:"))
+    {
+        return;
+    }
+    let url_owned = url.to_string();
+    thread::spawn(move || {
+        if let Ok(mut child) = Command::new("xdg-open")
+            .arg("--")
+            .arg(&url_owned)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let _ = child.wait();
+        }
+    });
 }
 
 fn send_desktop_notification(title: &str, body: &str) {
-    let _ = Command::new("notify-send")
-        .arg("--app-name=ttyphon")
-        .arg(title)
-        .arg(body)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let clean_title: String = title
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    let clean_body: String = body
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect();
+    if clean_body.is_empty() {
+        return;
+    }
+    thread::spawn(move || {
+        if let Ok(mut child) = Command::new("notify-send")
+            .arg("--app-name=ttyphon")
+            .arg("--")
+            .arg(&clean_title)
+            .arg(&clean_body)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let _ = child.wait();
+        }
+    });
 }
 
 impl ApplicationHandler<AppEvent> for App {
@@ -880,22 +1283,23 @@ impl ApplicationHandler<AppEvent> for App {
         };
         window.set_cursor(CursorIcon::Text);
 
-        let size = window.inner_size();
         let (cell_w, cell_h) = renderer.cell_size();
         let (pad_x, pad_y) = renderer.padding();
-        let (cols, rows) = compute_grid_size(size.width, size.height, cell_w, cell_h, pad_x, pad_y);
+        self.renderer = Some(renderer);
+        self.window = Some(window);
+
+        let bounds = self.workspace_bounds();
+        let (cols, rows) = compute_grid_size(bounds.w, bounds.h, cell_w, cell_h, pad_x, pad_y);
 
         eprintln!(
-            "ttyphon started | renderer: {} | grid: {}x{} | cell: {}x{}px",
-            renderer.backend_name(),
+            "ttyphon started | renderer: {} | lang: {} | grid: {}x{} | cell: {}x{}px",
+            self.renderer.as_ref().unwrap().backend_name(),
+            self.locale.code(),
             cols,
             rows,
             cell_w,
             cell_h
         );
-
-        self.renderer = Some(renderer);
-        self.window = Some(window);
 
         match self.spawn_pane(cols, rows) {
             Ok(pane) => {
@@ -934,11 +1338,13 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
 
-                for text in osc_writes {
-                    self.clipboard.set_clipboard(&text);
+                if self.config.terminal.allow_osc52 {
+                    for text in osc_writes {
+                        self.clipboard.set_clipboard(&text);
+                    }
                 }
-                for n in notifications {
-                    send_desktop_notification(&n.title, &n.body);
+                if let Some(n) = notifications.into_iter().next() {
+                    self.emit_desktop_notification(&n.title, &n.body);
                 }
 
                 if title_changed && self.workspace.active_pane_id() == Some(pane_id) {
@@ -1006,9 +1412,54 @@ impl ApplicationHandler<AppEvent> for App {
                 self.sync_all_panes_to_layout();
                 self.request_redraw();
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(ref mut renderer) = self.renderer {
+                    renderer.set_scale_factor(scale_factor as f32);
+                }
+                self.sync_all_panes_to_layout();
+                self.request_redraw();
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_px = (position.x, position.y);
                 self.update_cursor_icon();
+
+                let (win_w, win_h) = self.window_size_px();
+                let (cell_w, cell_h) = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| r.cell_size())
+                    .unwrap_or((8, 16));
+
+                if self.preferences.open {
+                    if self.preferences.on_cursor_move(
+                        position.x,
+                        position.y,
+                        &self.config,
+                        self.locale,
+                        win_w,
+                        win_h,
+                        cell_w,
+                        cell_h,
+                    ) {
+                        self.request_redraw();
+                    }
+                    return;
+                }
+
+                if self.menu.on_cursor_move(
+                    self.locale.strings(),
+                    position.x,
+                    position.y,
+                    win_w,
+                    win_h,
+                    cell_w,
+                    cell_h,
+                ) {
+                    self.request_redraw();
+                }
+                if self.menu.is_popup_open() {
+                    return;
+                }
 
                 if let Some(sel_pane_id) = self.selecting_pane {
                     if let Some(tab) = self.workspace.active_tab() {
@@ -1063,14 +1514,94 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                let bar_h = self.tab_bar_height();
-                if bar_h > 0 && self.cursor_px.1 < bar_h as f64 {
+                let (win_w, win_h) = self.window_size_px();
+                let (cell_w, cell_h) = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| r.cell_size())
+                    .unwrap_or((8, 16));
+
+                // Preferences modal intercepts pointer clicks while open
+                if self.preferences.open {
                     if button == MouseButton::Left && state == ElementState::Pressed {
-                        let win_w = self
-                            .window
-                            .as_ref()
-                            .map(|w| w.inner_size().width.max(1))
-                            .unwrap_or(1);
+                        match self.preferences.on_left_click(
+                            self.cursor_px.0,
+                            self.cursor_px.1,
+                            &mut self.config,
+                            self.locale,
+                            win_w,
+                            win_h,
+                            cell_w,
+                            cell_h,
+                        ) {
+                            PrefOutcome::ConfigChanged => self.apply_live_preferences(),
+                            PrefOutcome::SaveRequested => self.save_preferences(),
+                            PrefOutcome::CloseRequested => {
+                                self.preferences.close();
+                                self.update_cursor_icon();
+                                self.request_redraw();
+                            }
+                            PrefOutcome::Redraw => self.request_redraw(),
+                            PrefOutcome::None => {}
+                        }
+                    }
+                    return;
+                }
+
+                // Left click hits menu bar / open dropdown / context popup first
+                if button == MouseButton::Left && state == ElementState::Pressed {
+                    match self.menu.on_left_click(
+                        self.locale.strings(),
+                        self.cursor_px.0,
+                        self.cursor_px.1,
+                        win_w,
+                        win_h,
+                        cell_w,
+                        cell_h,
+                    ) {
+                        MenuClickResult::Trigger(action) => {
+                            self.execute_menu_action(action, event_loop);
+                            self.update_cursor_icon();
+                            return;
+                        }
+                        MenuClickResult::Consumed => {
+                            self.update_cursor_icon();
+                            self.request_redraw();
+                            return;
+                        }
+                        MenuClickResult::Ignored => {}
+                    }
+                }
+
+                // Right click opens ttyphon's context menu (Shift+Right bypasses app mouse tracking)
+                if button == MouseButton::Right && state == ElementState::Pressed {
+                    let forward_to_app = self
+                        .hit_test_pane(self.cursor_px.0, self.cursor_px.1)
+                        .map(|(pid, _)| self.should_forward_mouse(pid))
+                        .unwrap_or(false);
+                    if !forward_to_app {
+                        if let Some((pid, _)) =
+                            self.hit_test_pane(self.cursor_px.0, self.cursor_px.1)
+                        {
+                            if let Some(tab) = self.workspace.active_tab_mut() {
+                                tab.active_pane = pid;
+                            }
+                        }
+                        self.menu
+                            .open_context_menu(self.cursor_px.0, self.cursor_px.1);
+                        self.update_cursor_icon();
+                        self.request_redraw();
+                        return;
+                    }
+                }
+
+                let menu_h = self.menu_bar_height();
+                let bar_h = self.tab_bar_height();
+                if bar_h > 0
+                    && self.cursor_px.1 >= menu_h as f64
+                    && self.cursor_px.1 < (menu_h + bar_h) as f64
+                {
+                    if button == MouseButton::Left && state == ElementState::Pressed {
                         let tab_count = self.workspace.tabs.len();
                         let idx = ((self.cursor_px.0 / win_w as f64) * tab_count as f64) as usize;
                         self.workspace.select_tab(idx.min(tab_count - 1));
@@ -1246,6 +1777,16 @@ impl ApplicationHandler<AppEvent> for App {
                     return;
                 }
 
+                if self.preferences.open {
+                    self.handle_preferences_key(&event);
+                    return;
+                }
+
+                if self.menu.is_popup_open() {
+                    self.handle_menu_key(&event, event_loop);
+                    return;
+                }
+
                 if self.search.active {
                     self.handle_search_key(&event);
                     return;
@@ -1296,6 +1837,9 @@ impl ApplicationHandler<AppEvent> for App {
                             self.search.current_idx = 0;
                         }
                         self.request_redraw();
+                    }
+                    InputAction::OpenPreferences => {
+                        self.open_preferences();
                     }
                     InputAction::NewTab => {
                         let bounds = self.workspace_bounds();
@@ -1482,8 +2026,10 @@ impl ApplicationHandler<AppEvent> for App {
                     })
                     .collect();
 
+                let s = self.locale.strings();
                 let search_overlay = if self.search.active {
                     Some(SearchOverlay {
+                        prompt: s.search_prompt,
                         query: &self.search.query,
                         current_match: self.search.current_idx,
                         total_matches: self.search.matches.len(),
@@ -1492,11 +2038,42 @@ impl ApplicationHandler<AppEvent> for App {
                     None
                 };
 
+                let (win_w, win_h) = self.window_size_px();
+                let (cell_w, cell_h) = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| r.cell_size())
+                    .unwrap_or((8, 16));
+                let menu_data = self.menu.compute_render_data(
+                    s,
+                    win_w,
+                    win_h,
+                    cell_w,
+                    cell_h,
+                    self.ipc_server.is_some(),
+                );
+
+                let prefs_data = if self.preferences.open {
+                    Some(self.preferences.compute_render_data(
+                        &self.config,
+                        self.locale,
+                        win_w,
+                        win_h,
+                        cell_w,
+                        cell_h,
+                    ))
+                } else {
+                    None
+                };
+
                 let frame = RenderFrame {
                     panes: &pane_views,
                     dividers: &dividers,
                     tabs: &tab_items,
+                    tab_bar_y: menu_data.bar_height,
                     tab_bar_height: bar_h,
+                    menu: Some(&menu_data),
+                    preferences: prefs_data.as_ref(),
                     search: search_overlay,
                     palette: &self.palette,
                 };

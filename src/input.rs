@@ -25,6 +25,7 @@ pub enum InputAction {
     FocusPane(FocusDir),
     ToggleSearch,
     CopyLastCommand,
+    OpenPreferences,
 }
 
 /// Translates a winit keyboard press + active modifiers into either a local shortcut
@@ -82,13 +83,14 @@ pub fn translate_key(event: &KeyEvent, mods: ModifiersState, modes: TerminalMode
         }
     }
 
-    // Font zoom shortcuts
+    // Font zoom & Preferences (Ctrl+,) shortcuts
     if ctrl && !alt {
         if let Key::Character(ref s) = event.logical_key {
             match s.as_str() {
                 "+" | "=" => return InputAction::ZoomIn,
                 "-" => return InputAction::ZoomOut,
                 "0" => return InputAction::ZoomReset,
+                "," => return InputAction::OpenPreferences,
                 _ => {}
             }
         }

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::renderer::font::FontAtlas;
 
-pub const ATLAS_SIZE: u32 = 1024;
+pub const ATLAS_SIZE: u32 = 2048;
 const GLYPH_PAD: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -20,8 +20,9 @@ pub struct AtlasEntry {
     pub dv: f32,
     pub width: u32,
     pub height: u32,
-    pub xmin: i32,
-    pub ymin: i32,
+    pub left: i32,
+    pub top: i32,
+    pub is_color: bool,
 }
 
 #[derive(Debug)]
@@ -30,12 +31,13 @@ pub struct PendingUpload {
     pub y: u32,
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8>,
+    /// RGBA8 pixel buffer (`width * height * 4` bytes).
+    pub rgba_pixels: Vec<u8>,
 }
 
-/// Shelf-based 2D texture packer for an R8 GPU Glyph Atlas.
-/// Reserves pixel `(0, 0)` as a solid `255` white texel so solid quads (backgrounds,
-/// selection, cursor, underlines) and text glyphs share a single instanced draw call.
+/// Shelf-based 2D texture packer for an RGBA8 GPU Glyph Atlas.
+/// Reserves pixel `(0, 0)` as a solid `(255, 255, 255, 255)` white texel so solid quads,
+/// tinted monochrome text glyphs, and full-color RGBA emojis all render in 1 single draw call.
 pub struct GlyphAtlasPacker {
     size: u32,
     cursor_x: u32,
@@ -69,17 +71,16 @@ impl GlyphAtlasPacker {
         (half_texel, half_texel)
     }
 
-    /// Resets the atlas layout (called on init, font resize, or when full).
+    /// Resets the atlas layout (called on init, font/DPI resize, or when full).
     pub fn reset(&mut self) {
         self.entries.clear();
-        // Reserve top-left 2x2 block for the solid white texel (with padding)
         self.cursor_x = 3;
         self.cursor_y = 0;
         self.shelf_height = 3;
         self.needs_full_clear = true;
     }
 
-    /// Looks up or packs a rasterized glyph, returning its UV entry and an optional
+    /// Looks up or packs a rasterized RGBA8 glyph, returning its UV entry and an optional
     /// sub-texture upload if it was newly inserted.
     pub fn get_or_pack(
         &mut self,
@@ -96,8 +97,9 @@ impl GlyphAtlasPacker {
         let glyph = font.rasterize(ch, bold, italic);
         let gw = glyph.width as u32;
         let gh = glyph.height as u32;
-        let xmin = glyph.xmin;
-        let ymin = glyph.ymin;
+        let left = glyph.left;
+        let top = glyph.top;
+        let is_color = glyph.is_color;
 
         if gw == 0 || gh == 0 {
             let entry = AtlasEntry {
@@ -107,23 +109,22 @@ impl GlyphAtlasPacker {
                 dv: 0.0,
                 width: 0,
                 height: 0,
-                xmin,
-                ymin,
+                left,
+                top,
+                is_color,
             };
             self.entries.insert(key, entry);
             return (entry, None);
         }
 
-        let pixels = glyph.bitmap.clone();
+        let rgba_pixels = glyph.rgba.clone();
 
-        // Advance to next shelf if needed
         if self.cursor_x + gw + GLYPH_PAD > self.size {
             self.cursor_x = 0;
             self.cursor_y += self.shelf_height + GLYPH_PAD;
             self.shelf_height = 0;
         }
 
-        // If atlas is completely full, clear and repack lazily on subsequent glyphs
         if self.cursor_y + gh + GLYPH_PAD > self.size {
             self.reset();
         }
@@ -141,8 +142,9 @@ impl GlyphAtlasPacker {
             dv: gh as f32 * inv,
             width: gw,
             height: gh,
-            xmin,
-            ymin,
+            left,
+            top,
+            is_color,
         };
         self.entries.insert(key, entry);
 
@@ -151,7 +153,7 @@ impl GlyphAtlasPacker {
             y,
             width: gw,
             height: gh,
-            pixels,
+            rgba_pixels,
         };
         (entry, Some(upload))
     }
@@ -163,7 +165,7 @@ mod tests {
 
     #[test]
     fn packer_reserves_solid_white_texel() {
-        let packer = GlyphAtlasPacker::new(1024);
+        let packer = GlyphAtlasPacker::new(ATLAS_SIZE);
         let (u, v) = packer.solid_uv();
         assert!(u > 0.0 && u < 0.01);
         assert_eq!(u, v);

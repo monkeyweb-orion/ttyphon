@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::renderer::RendererPreference;
 use crate::terminal::cell::Rgb;
@@ -15,6 +15,9 @@ height = 600
 padding_x = 8
 padding_y = 8
 title = "ttyphon"
+show_menu_bar = true
+# "auto" (OS locale), "pt-BR", "en-US", "es-ES", "fr-FR", "de-DE"
+language = "auto"
 
 [font]
 # Leave empty to auto-detect the system monospace font
@@ -25,6 +28,8 @@ size = 15.0
 # Leave empty to use $SHELL or /bin/sh
 shell = ""
 scrollback = 10000
+# Allow terminal apps (e.g. tmux/neovim) to write to clipboard via OSC 52
+allow_osc52 = true
 
 [renderer]
 # "auto", "cpu", or "gpu"
@@ -44,7 +49,7 @@ enabled = false
 allow_execute = false
 "##;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub window: WindowConfig,
@@ -55,27 +60,14 @@ pub struct Config {
     pub ipc: IpcConfig,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            window: WindowConfig::default(),
-            font: FontConfig::default(),
-            terminal: TerminalConfig::default(),
-            renderer: RendererConfig::default(),
-            colors: ColorsConfig::default(),
-            ipc: IpcConfig::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IpcConfig {
     pub enabled: bool,
     pub allow_execute: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowConfig {
     pub width: u32,
@@ -83,6 +75,8 @@ pub struct WindowConfig {
     pub padding_x: u32,
     pub padding_y: u32,
     pub title: String,
+    pub show_menu_bar: bool,
+    pub language: String,
 }
 
 impl Default for WindowConfig {
@@ -93,11 +87,13 @@ impl Default for WindowConfig {
             padding_x: 8,
             padding_y: 8,
             title: "ttyphon".to_string(),
+            show_menu_bar: true,
+            language: "auto".to_string(),
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FontConfig {
     pub family: String,
@@ -113,11 +109,12 @@ impl Default for FontConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalConfig {
     pub shell: String,
     pub scrollback: usize,
+    pub allow_osc52: bool,
 }
 
 impl Default for TerminalConfig {
@@ -125,11 +122,12 @@ impl Default for TerminalConfig {
         Self {
             shell: String::new(),
             scrollback: 10_000,
+            allow_osc52: true,
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RendererConfig {
     pub backend: String,
@@ -143,7 +141,7 @@ impl Default for RendererConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ColorsConfig {
     pub foreground: Option<String>,
@@ -153,6 +151,60 @@ pub struct ColorsConfig {
     pub selection_fg: Option<String>,
     pub ansi: Option<Vec<String>>,
 }
+
+/// Built-in color theme preset selectable from Preferences.
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePreset {
+    pub name: &'static str,
+    pub foreground: &'static str,
+    pub background: &'static str,
+    pub cursor: &'static str,
+    pub selection_bg: &'static str,
+    pub selection_fg: &'static str,
+}
+
+pub const THEME_PRESETS: &[ThemePreset] = &[
+    ThemePreset {
+        name: "Tokyo Night",
+        foreground: "#C0CAF5",
+        background: "#16161E",
+        cursor: "#7AA2F7",
+        selection_bg: "#33467C",
+        selection_fg: "#C0CAF5",
+    },
+    ThemePreset {
+        name: "Catppuccin Mocha",
+        foreground: "#CDD6F4",
+        background: "#1E1E2E",
+        cursor: "#F5E0DC",
+        selection_bg: "#45475A",
+        selection_fg: "#CDD6F4",
+    },
+    ThemePreset {
+        name: "Dracula",
+        foreground: "#F8F8F2",
+        background: "#282A36",
+        cursor: "#BD93F9",
+        selection_bg: "#44475A",
+        selection_fg: "#F8F8F2",
+    },
+    ThemePreset {
+        name: "Gruvbox Dark",
+        foreground: "#EBDBB2",
+        background: "#1D2021",
+        cursor: "#FE8019",
+        selection_bg: "#504945",
+        selection_fg: "#EBDBB2",
+    },
+    ThemePreset {
+        name: "Solarized Light",
+        foreground: "#586E75",
+        background: "#FDF6E3",
+        cursor: "#268BD2",
+        selection_bg: "#EEE8D5",
+        selection_fg: "#073642",
+    },
+];
 
 impl Config {
     pub fn default_config_path() -> Option<PathBuf> {
@@ -200,6 +252,45 @@ impl Config {
                 Self::default()
             }
         }
+    }
+
+    pub fn save(&self, explicit_path: Option<&Path>) -> Result<PathBuf, String> {
+        let path = Self::resolve_config_path(explicit_path)
+            .ok_or_else(|| "Could not determine config file path ($HOME not set)".to_string())?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed to create config directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let content = toml::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize config TOML: {e}"))?;
+        fs::write(&path, content)
+            .map_err(|e| format!("Failed to write config {}: {e}", path.display()))?;
+        Ok(path)
+    }
+
+    pub fn apply_theme_preset(&mut self, preset: &ThemePreset) {
+        self.colors.foreground = Some(preset.foreground.to_string());
+        self.colors.background = Some(preset.background.to_string());
+        self.colors.cursor = Some(preset.cursor.to_string());
+        self.colors.selection_bg = Some(preset.selection_bg.to_string());
+        self.colors.selection_fg = Some(preset.selection_fg.to_string());
+    }
+
+    pub fn matching_theme_index(&self) -> Option<usize> {
+        let bg = self
+            .colors
+            .background
+            .as_deref()
+            .unwrap_or("#16161E")
+            .trim()
+            .to_ascii_uppercase();
+        THEME_PRESETS
+            .iter()
+            .position(|p| p.background.eq_ignore_ascii_case(&bg))
     }
 
     fn sanitize(&mut self) {
