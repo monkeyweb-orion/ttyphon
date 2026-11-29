@@ -23,6 +23,11 @@ pub enum InputAction {
     SelectTab(usize),
     SplitPane(SplitDirection),
     FocusPane(FocusDir),
+    ResizePane(FocusDir),
+    EqualizeSplits,
+    TogglePaneZoom,
+    JumpPrevPrompt,
+    JumpNextPrompt,
     ToggleSearch,
     CopyLastCommand,
     OpenPreferences,
@@ -49,7 +54,7 @@ pub(crate) fn translate_key_parts(
     let alt = mods.alt_key();
     let shift = mods.shift_key();
 
-    // Ctrl+Shift shortcuts (clipboard, tabs, splits, search, pane focus)
+    // Ctrl+Shift shortcuts (clipboard, tabs, splits, zoom, search, pane focus, prompt nav)
     if ctrl && shift && !alt {
         match logical_key {
             Key::Character(s) => match s.to_ascii_lowercase().as_str() {
@@ -59,6 +64,7 @@ pub(crate) fn translate_key_parts(
                 "w" => return InputAction::ClosePane,
                 "d" => return InputAction::SplitPane(SplitDirection::Horizontal),
                 "e" => return InputAction::SplitPane(SplitDirection::Vertical),
+                "z" => return InputAction::TogglePaneZoom,
                 "f" => return InputAction::ToggleSearch,
                 "g" => return InputAction::CopyLastCommand,
                 _ => {}
@@ -68,6 +74,20 @@ pub(crate) fn translate_key_parts(
             Key::Named(NamedKey::ArrowRight) => return InputAction::FocusPane(FocusDir::Right),
             Key::Named(NamedKey::ArrowUp) => return InputAction::FocusPane(FocusDir::Up),
             Key::Named(NamedKey::ArrowDown) => return InputAction::FocusPane(FocusDir::Down),
+            Key::Named(NamedKey::PageUp) => return InputAction::JumpPrevPrompt,
+            Key::Named(NamedKey::PageDown) => return InputAction::JumpNextPrompt,
+            _ => {}
+        }
+    }
+
+    // Ctrl+Alt shortcuts (split resize & equalize)
+    if ctrl && alt && !shift {
+        match logical_key {
+            Key::Named(NamedKey::ArrowLeft) => return InputAction::ResizePane(FocusDir::Left),
+            Key::Named(NamedKey::ArrowRight) => return InputAction::ResizePane(FocusDir::Right),
+            Key::Named(NamedKey::ArrowUp) => return InputAction::ResizePane(FocusDir::Up),
+            Key::Named(NamedKey::ArrowDown) => return InputAction::ResizePane(FocusDir::Down),
+            Key::Character(s) if s == "0" => return InputAction::EqualizeSplits,
             _ => {}
         }
     }
@@ -381,5 +401,33 @@ mod tests {
             TerminalModes::default(),
         );
         assert_eq!(action_none, InputAction::None);
+    }
+
+    #[test]
+    fn workspace_and_prompt_shortcuts() {
+        let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let ctrl_alt = ModifiersState::CONTROL | ModifiersState::ALT;
+        let modes = TerminalModes::default();
+
+        assert_eq!(
+            translate_key_parts(&Key::Character("z".into()), None, ctrl_shift, modes),
+            InputAction::TogglePaneZoom
+        );
+        assert_eq!(
+            translate_key_parts(&Key::Named(NamedKey::PageUp), None, ctrl_shift, modes),
+            InputAction::JumpPrevPrompt
+        );
+        assert_eq!(
+            translate_key_parts(&Key::Named(NamedKey::PageDown), None, ctrl_shift, modes),
+            InputAction::JumpNextPrompt
+        );
+        assert_eq!(
+            translate_key_parts(&Key::Named(NamedKey::ArrowRight), None, ctrl_alt, modes),
+            InputAction::ResizePane(FocusDir::Right)
+        );
+        assert_eq!(
+            translate_key_parts(&Key::Character("0".into()), None, ctrl_alt, modes),
+            InputAction::EqualizeSplits
+        );
     }
 }

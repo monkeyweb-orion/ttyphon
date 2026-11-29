@@ -41,6 +41,14 @@ pub struct CommandBlock {
     pub exit_code: Option<i32>,
 }
 
+/// Semantic status of an OSC 133 prompt block for gutter visual markers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptStatus {
+    Running,
+    Success,
+    Failed,
+}
+
 /// Extracted text snapshot of a semantic command block for IPC/MCP or clipboard export.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandSnapshot {
@@ -400,6 +408,62 @@ impl Terminal {
             exit_code: block.exit_code,
             cwd: self.cwd.clone(),
         })
+    }
+
+    /// Returns the OSC 133 prompt marker status if visible row `vrow` starts a semantic command block.
+    pub fn prompt_marker_at_visible_row(&self, vrow: usize) -> Option<PromptStatus> {
+        if self.modes.alternate_screen || self.command_blocks.is_empty() {
+            return None;
+        }
+        let abs_row = self.viewport_to_abs(vrow, 0).row;
+        let block = self
+            .command_blocks
+            .iter()
+            .rev()
+            .find(|b| b.prompt_row == abs_row)?;
+        Some(match block.exit_code {
+            None => PromptStatus::Running,
+            Some(0) => PromptStatus::Success,
+            Some(_) => PromptStatus::Failed,
+        })
+    }
+
+    /// Scrolls up to the previous OSC 133 prompt block in scrollback history.
+    pub fn jump_to_prev_prompt(&mut self) -> bool {
+        if self.modes.alternate_screen || self.command_blocks.is_empty() {
+            return false;
+        }
+        let sb_len = self.scrollback.len();
+        for block in self.command_blocks.iter().rev() {
+            let desired_top = block.prompt_row.saturating_sub(2);
+            let new_offset = sb_len.saturating_sub(desired_top).min(sb_len);
+            if new_offset > self.scroll_offset {
+                self.scroll_offset = new_offset;
+                self.dirty = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Scrolls down to the next OSC 133 prompt block (or back to live viewport when past the last).
+    pub fn jump_to_next_prompt(&mut self) -> bool {
+        if self.modes.alternate_screen || self.scroll_offset == 0 {
+            return false;
+        }
+        let sb_len = self.scrollback.len();
+        for block in &self.command_blocks {
+            let desired_top = block.prompt_row.saturating_sub(2);
+            let new_offset = sb_len.saturating_sub(desired_top).min(sb_len);
+            if new_offset < self.scroll_offset {
+                self.scroll_offset = new_offset;
+                self.dirty = true;
+                return true;
+            }
+        }
+        self.scroll_offset = 0;
+        self.dirty = true;
+        true
     }
 
     pub(super) fn current_abs_row(&self) -> usize {
@@ -1072,5 +1136,43 @@ mod tests {
         let cr = term.visible_cell(0, 7);
         assert_eq!(cr.flags.underline_style(), UnderlineStyle::None);
         assert_eq!(cr.underline_color, None);
+    }
+
+    #[test]
+    fn osc133_prompt_navigation_and_markers() {
+        let mut term = Terminal::new(30, 4);
+        // Emit 3 command blocks that push into scrollback:
+        // block 0 (success) at abs_row 0, block 1 (failed) at abs_row 3, block 2 (running) at abs_row 6
+        term.process_bytes(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07ok\x1b]133;C\x07\r\nout1\r\nout2\r\n\x1b]133;D;0\x07",
+        );
+        term.process_bytes(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07fail\x1b]133;C\x07\r\nerr1\r\nerr2\r\n\x1b]133;D;1\x07",
+        );
+        term.process_bytes(b"\x1b]133;A\x07$ \x1b]133;B\x07running");
+
+        // Live viewport shows abs rows 3..=6: row 0 = block 1 (Failed), row 3 = block 2 (Running)
+        assert_eq!(term.prompt_marker_at_visible_row(0), Some(PromptStatus::Failed));
+        assert_eq!(term.prompt_marker_at_visible_row(1), None);
+        assert_eq!(term.prompt_marker_at_visible_row(3), Some(PromptStatus::Running));
+
+        // Jump up to previous prompt (block 1 -> desired_top 1, then block 0 -> desired_top 0)
+        assert!(term.jump_to_prev_prompt());
+        let off1 = term.scroll_offset();
+        assert!(off1 > 0);
+        assert!(term.jump_to_prev_prompt());
+        let off2 = term.scroll_offset();
+        assert!(off2 > off1);
+        assert_eq!(term.prompt_marker_at_visible_row(0), Some(PromptStatus::Success));
+
+        // Jump forward back down to live viewport
+        assert!(term.jump_to_next_prompt());
+        assert!(term.scroll_offset() < off2);
+        while term.jump_to_next_prompt() {}
+        assert_eq!(term.scroll_offset(), 0);
+
+        // Markers hidden on alternate screen
+        term.process_bytes(b"\x1b[?1049h");
+        assert_eq!(term.prompt_marker_at_visible_row(0), None);
     }
 }

@@ -65,7 +65,7 @@ ttyphon --ipc-call '{"method":"last_command"}'
 
 ## Atalhos disponíveis
 
-- **Abas & Splits:** `Ctrl+Shift+T` (nova aba), `Ctrl+Shift+D` (split horizontal), `Ctrl+Shift+E` (split vertical), `Ctrl+Shift+W` (fechar painel), `Ctrl+Tab` / `Ctrl+Shift+Tab` / `Alt+1..9` (abas), `Ctrl+Shift+Setas` (foco entre painéis)
-- **Busca & Navegação:** `Ctrl+Shift+F` (busca no scrollback), `Shift+PageUp/PageDown` ou scroll do mouse (histórico), `Ctrl+ + / - / 0` (zoom da fonte)
+- **Abas & Splits:** `Ctrl+Shift+T` (nova aba herdando `CWD`), `Ctrl+Shift+D` (split horizontal), `Ctrl+Shift+E` (split vertical), `Ctrl+Shift+W` (fechar painel), `Ctrl+Shift+Z` (maximizar/restaurar painel — *Pane Zoom*), `Ctrl+Alt+Setas` ou arrastar divisor (redimensionar splits), `Ctrl+Alt+0` ou duplo clique no divisor (equalizar 50/50), `Ctrl+Tab` / `Ctrl+Shift+Tab` / `Alt+1..9` (abas), `Ctrl+Shift+Setas` (foco entre painéis)
+- **Busca & Navegação:** `Ctrl+Shift+F` (busca no scrollback), `Shift+PageUp/PageDown` ou scroll do mouse (histórico), `Ctrl+Shift+PageUp/PageDown` (saltar entre prompts `OSC 133`), `Ctrl+ + / - / 0` (zoom da fonte)
 - **Links & AI:** `Ctrl + Clique` em URLs/`OSC 8` (abre no navegador via `xdg-open`), `Ctrl+Shift+G` (copia o último comando + saída + `exit code` capturados via `OSC 133`)
 - **Seleção & Clipboard:** arrastar / duplo clique / triplo clique (`PRIMARY`), `Ctrl+Shift+C` / `Ctrl+Shift+V` / botão do meio, `Shift + mouse` (ignora captura de mouse de apps como `vim`/`htop`)

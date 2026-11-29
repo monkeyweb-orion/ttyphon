@@ -78,7 +78,8 @@ impl App {
                     .unwrap_or((8, 8));
                 let (cols, rows) =
                     compute_grid_size(bounds.w, bounds.h, cell_w, cell_h, pad_x, pad_y);
-                if let Ok(pane) = self.spawn_pane(cols, rows) {
+                let cwd = self.active_pane_cwd();
+                if let Ok(pane) = self.spawn_pane(cols, rows, cwd.as_deref()) {
                     self.workspace.add_tab(pane);
                     self.search.clear();
                     self.sync_all_panes_to_layout();
@@ -87,7 +88,8 @@ impl App {
                 }
             }
             MenuAction::SplitHorizontal => {
-                if let Ok(pane) = self.spawn_pane(80, 24) {
+                let cwd = self.active_pane_cwd();
+                if let Ok(pane) = self.spawn_pane(80, 24, cwd.as_deref()) {
                     if self
                         .workspace
                         .split_active_pane(pane, SplitDirection::Horizontal)
@@ -100,7 +102,8 @@ impl App {
                 }
             }
             MenuAction::SplitVertical => {
-                if let Ok(pane) = self.spawn_pane(80, 24) {
+                let cwd = self.active_pane_cwd();
+                if let Ok(pane) = self.spawn_pane(80, 24, cwd.as_deref()) {
                     if self
                         .workspace
                         .split_active_pane(pane, SplitDirection::Vertical)
@@ -195,6 +198,22 @@ impl App {
                 }
                 self.sync_all_panes_to_layout();
                 self.request_redraw();
+            }
+            MenuAction::TogglePaneZoom => {
+                if let Some(tab) = self.workspace.active_tab_mut() {
+                    if tab.toggle_zoom() {
+                        self.sync_all_panes_to_layout();
+                        self.request_redraw();
+                    }
+                }
+            }
+            MenuAction::EqualizeSplits => {
+                if let Some(tab) = self.workspace.active_tab_mut() {
+                    if tab.equalize_splits() {
+                        self.sync_all_panes_to_layout();
+                        self.request_redraw();
+                    }
+                }
             }
             MenuAction::ToggleMenuBar => {
                 self.menu.show_bar = !self.menu.show_bar;
@@ -366,7 +385,8 @@ impl ApplicationHandler<AppEvent> for App {
             cell_h
         );
 
-        match self.spawn_pane(cols, rows) {
+        let initial_cwd = self.cli.working_dir.clone();
+        match self.spawn_pane(cols, rows, initial_cwd.as_deref()) {
             Ok(pane) => {
                 self.workspace.add_tab(pane);
             }
@@ -576,6 +596,26 @@ impl ApplicationHandler<AppEvent> for App {
                     return;
                 }
 
+                if let Some(handle) = self.dragging_divider.clone() {
+                    let ratio = match handle.direction {
+                        SplitDirection::Horizontal => {
+                            let usable = handle.container.w.saturating_sub(DIVIDER_PX).max(1) as f64;
+                            ((position.x - handle.container.x as f64) / usable) as f32
+                        }
+                        SplitDirection::Vertical => {
+                            let usable = handle.container.h.saturating_sub(DIVIDER_PX).max(1) as f64;
+                            ((position.y - handle.container.y as f64) / usable) as f32
+                        }
+                    };
+                    if let Some(tab) = self.workspace.active_tab_mut() {
+                        if tab.set_divider_ratio(&handle.path, ratio) {
+                            self.sync_all_panes_to_layout();
+                            self.request_redraw();
+                        }
+                    }
+                    return;
+                }
+
                 if let Some(sel_pane_id) = self.selecting_pane {
                     if let Some(tab) = self.workspace.active_tab() {
                         let bounds = self.workspace_bounds();
@@ -727,6 +767,15 @@ impl ApplicationHandler<AppEvent> for App {
                     return;
                 }
 
+                // Finish dragging a split divider on Left release
+                if button == MouseButton::Left
+                    && state == ElementState::Released
+                    && self.dragging_divider.take().is_some()
+                {
+                    self.update_cursor_icon();
+                    return;
+                }
+
                 // Ctrl + Left Click opens OSC 8 hyperlink or detected URL via xdg-open
                 if button == MouseButton::Left
                     && state == ElementState::Pressed
@@ -734,6 +783,35 @@ impl ApplicationHandler<AppEvent> for App {
                 {
                     if let Some(url) = self.hyperlink_under_cursor() {
                         open_url(&url);
+                        return;
+                    }
+                }
+
+                // Dragging or double-clicking a split divider resizes / equalizes panes
+                if button == MouseButton::Left && state == ElementState::Pressed {
+                    if let Some(handle) = self.hit_test_divider(self.cursor_px.0, self.cursor_px.1)
+                    {
+                        let now = Instant::now();
+                        let is_double = self
+                            .last_divider_click
+                            .as_ref()
+                            .map(|(p, t)| {
+                                *p == handle.path && now.duration_since(*t) <= MULTI_CLICK_WINDOW
+                            })
+                            .unwrap_or(false);
+                        if is_double {
+                            self.last_divider_click = None;
+                            if let Some(tab) = self.workspace.active_tab_mut() {
+                                if tab.set_divider_ratio(&handle.path, 0.5) {
+                                    self.sync_all_panes_to_layout();
+                                    self.request_redraw();
+                                }
+                            }
+                        } else {
+                            self.last_divider_click = Some((handle.path.clone(), now));
+                            self.dragging_divider = Some(handle);
+                            self.update_cursor_icon();
+                        }
                         return;
                     }
                 }
@@ -970,7 +1048,8 @@ impl ApplicationHandler<AppEvent> for App {
                             .unwrap_or((8, 8));
                         let (cols, rows) =
                             compute_grid_size(bounds.w, bounds.h, cell_w, cell_h, pad_x, pad_y);
-                        if let Ok(pane) = self.spawn_pane(cols, rows) {
+                        let cwd = self.active_pane_cwd();
+                        if let Ok(pane) = self.spawn_pane(cols, rows, cwd.as_deref()) {
                             self.workspace.add_tab(pane);
                             self.search.clear();
                             self.sync_all_panes_to_layout();
@@ -1015,7 +1094,8 @@ impl ApplicationHandler<AppEvent> for App {
                         }
                     }
                     InputAction::SplitPane(dir) => {
-                        if let Ok(pane) = self.spawn_pane(80, 24) {
+                        let cwd = self.active_pane_cwd();
+                        if let Ok(pane) = self.spawn_pane(80, 24, cwd.as_deref()) {
                             if self.workspace.split_active_pane(pane, dir) {
                                 self.search.clear();
                                 self.sync_all_panes_to_layout();
@@ -1028,8 +1108,47 @@ impl ApplicationHandler<AppEvent> for App {
                         let bounds = self.workspace_bounds();
                         if self.workspace.focus_neighbor(dir, bounds, DIVIDER_PX) {
                             self.search.clear();
+                            self.sync_all_panes_to_layout();
                             self.update_window_title();
                             self.request_redraw();
+                        }
+                    }
+                    InputAction::ResizePane(dir) => {
+                        if let Some(tab) = self.workspace.active_tab_mut() {
+                            if tab.resize_active_pane(dir, 0.05) {
+                                self.sync_all_panes_to_layout();
+                                self.request_redraw();
+                            }
+                        }
+                    }
+                    InputAction::EqualizeSplits => {
+                        if let Some(tab) = self.workspace.active_tab_mut() {
+                            if tab.equalize_splits() {
+                                self.sync_all_panes_to_layout();
+                                self.request_redraw();
+                            }
+                        }
+                    }
+                    InputAction::TogglePaneZoom => {
+                        if let Some(tab) = self.workspace.active_tab_mut() {
+                            if tab.toggle_zoom() {
+                                self.sync_all_panes_to_layout();
+                                self.request_redraw();
+                            }
+                        }
+                    }
+                    InputAction::JumpPrevPrompt => {
+                        if let Some(pane) = self.workspace.active_pane_mut() {
+                            if pane.terminal.jump_to_prev_prompt() {
+                                self.request_redraw();
+                            }
+                        }
+                    }
+                    InputAction::JumpNextPrompt => {
+                        if let Some(pane) = self.workspace.active_pane_mut() {
+                            if pane.terminal.jump_to_next_prompt() {
+                                self.request_redraw();
+                            }
                         }
                     }
                     InputAction::SendBytes(bytes) => {
@@ -1086,6 +1205,7 @@ impl ApplicationHandler<AppEvent> for App {
                 let bounds = self.workspace_bounds();
                 let (pane_rects, dividers) = tab.layout(bounds, DIVIDER_PX);
                 let active_pane_id = tab.active_pane;
+                let tab_is_zoomed = tab.is_zoomed();
 
                 let (cell_w, cell_h) = self
                     .renderer
@@ -1099,6 +1219,8 @@ impl ApplicationHandler<AppEvent> for App {
                 } else {
                     self.ime_preedit.as_ref().map(|p| p.text.as_str())
                 };
+
+                let show_prompt_markers = self.config.terminal.show_prompt_markers;
 
                 let mut pane_views = Vec::with_capacity(pane_rects.len());
                 for (id, rect) in &pane_rects {
@@ -1125,8 +1247,10 @@ impl ApplicationHandler<AppEvent> for App {
                             terminal: &pane.terminal,
                             rect: *rect,
                             focused,
+                            zoomed: focused && tab_is_zoomed,
                             window_focused: self.window_focused,
                             cursor_visible_phase: cursor_phase,
+                            show_prompt_markers,
                             ime_preedit: if focused { ime_text } else { None },
                             search_matches: matches,
                             current_match: cur_match,
@@ -1146,7 +1270,9 @@ impl ApplicationHandler<AppEvent> for App {
                             .get(&t.active_pane)
                             .map(|p| p.terminal.title.as_str())
                             .unwrap_or("ttyphon");
-                        if count > 1 {
+                        if t.is_zoomed() {
+                            format!("{base} ({count}) [Z]")
+                        } else if count > 1 {
                             format!("{base} ({count})")
                         } else {
                             base.to_string()

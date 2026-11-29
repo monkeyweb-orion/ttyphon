@@ -23,6 +23,7 @@ use crate::renderer::{
 };
 use crate::terminal::cell::{CellFlags, Color, CursorShape, Rgb, UnderlineStyle};
 use crate::terminal::palette::Palette;
+use crate::terminal::PromptStatus;
 
 const VERT_SHADER_330: &str = r#"#version 330 core
 layout (location = 0) in vec2 a_pos;
@@ -557,6 +558,26 @@ impl GpuRenderer {
             let cell_y = rect.y + self.padding_y + (row as u32) * cell_h;
             if cell_y >= clip_bottom {
                 break;
+            }
+
+            if pane.show_prompt_markers {
+                if let Some(status) = term.prompt_marker_at_visible_row(row) {
+                    let marker_color = match status {
+                        PromptStatus::Success => term.palette.ansi[2],
+                        PromptStatus::Failed => term.palette.ansi[1],
+                        PromptStatus::Running => term.palette.cursor,
+                    };
+                    let mh = cell_h.saturating_sub(4).max(2).min(clip_bottom.saturating_sub(cell_y));
+                    Self::push_rect(
+                        &mut self.fg_instances,
+                        (rect.x + 1) as f32,
+                        (cell_y + 2).min(clip_bottom.saturating_sub(mh)) as f32,
+                        3.0,
+                        mh as f32,
+                        solid_uv,
+                        marker_color,
+                    );
+                }
             }
 
             for col in 0..term.cols() {
@@ -1354,8 +1375,8 @@ impl Renderer for GpuRenderer {
             );
         }
 
-        if frame.panes.len() > 1 {
-            if let Some(focused) = frame.panes.iter().find(|p| p.focused) {
+        if let Some(focused) = frame.panes.iter().find(|p| p.focused) {
+            if frame.panes.len() > 1 || focused.zoomed {
                 Self::push_rect(
                     &mut self.overlay_instances,
                     focused.rect.x as f32,

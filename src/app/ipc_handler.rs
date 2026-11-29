@@ -142,7 +142,8 @@ impl App {
                     .unwrap_or((8, 8));
                 let (cols, rows) =
                     compute_grid_size(bounds.w, bounds.h, cell_w, cell_h, pad_x, pad_y);
-                match self.spawn_pane(cols, rows) {
+                let cwd = self.active_pane_cwd();
+                match self.spawn_pane(cols, rows, cwd.as_deref()) {
                     Ok(pane) => {
                         let pid = pane.id;
                         self.workspace.add_tab(pane);
@@ -159,7 +160,8 @@ impl App {
                     "vertical" | "v" => SplitDirection::Vertical,
                     _ => SplitDirection::Horizontal,
                 };
-                match self.spawn_pane(80, 24) {
+                let cwd = self.active_pane_cwd();
+                match self.spawn_pane(80, 24, cwd.as_deref()) {
                     Ok(pane) => {
                         let pid = pane.id;
                         if self.workspace.split_active_pane(pane, dir) {

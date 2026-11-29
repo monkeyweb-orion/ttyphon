@@ -10,6 +10,7 @@ use crate::renderer::RendererPreference;
 pub struct CliOverrides {
     pub config_path: Option<PathBuf>,
     pub shell: Option<String>,
+    pub working_dir: Option<PathBuf>,
     pub font_size: Option<f32>,
     pub renderer_pref: Option<RendererPreference>,
     pub ipc_enabled: Option<bool>,
@@ -21,6 +22,7 @@ impl CliOverrides {
         let mut args = std::env::args().skip(1);
         let mut config_path = None;
         let mut shell = None;
+        let mut working_dir = None;
         let mut font_size = None;
         let mut renderer_pref = None;
         let mut ipc_enabled = None;
@@ -63,6 +65,9 @@ impl CliOverrides {
                 "--shell" | "-e" => {
                     shell = args.next();
                 }
+                "--working-directory" | "-d" => {
+                    working_dir = args.next().map(PathBuf::from);
+                }
                 "--font-size" => {
                     if let Some(v) = args.next().and_then(|s| s.parse::<f32>().ok()) {
                         font_size = Some(v.clamp(8.0, 72.0));
@@ -82,6 +87,7 @@ impl CliOverrides {
                                --print-default-config     Print default TOML config and exit\n\
                                --shell-integration <SH>   Print OSC 133/7 snippet (bash|zsh|fish)\n\
                            -e, --shell <PATH>             Shell executable to run (default: $SHELL)\n\
+                           -d, --working-directory <DIR>  Initial working directory for the shell\n\
                                --font-size <PX>           Font size in pixels (default: 15)\n\
                                --lang <CODE>              UI language (auto|pt-BR|en-US|es-ES|fr-FR|de-DE)\n\
                                --gpu                      Force OpenGL GPU renderer\n\
@@ -134,6 +140,7 @@ impl CliOverrides {
         Self {
             config_path,
             shell,
+            working_dir,
             font_size,
             renderer_pref,
             ipc_enabled,

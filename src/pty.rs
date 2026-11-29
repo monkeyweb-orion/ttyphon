@@ -3,6 +3,8 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{FromRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Linux/POSIX Pseudo-Terminal (PTY) managing a child shell process.
@@ -22,6 +24,7 @@ impl Pty {
         rows: u16,
         shell_override: Option<&str>,
         ipc_socket_path: Option<&str>,
+        working_dir: Option<&Path>,
     ) -> io::Result<Self> {
         let shell_path = shell_override
             .map(|s| s.to_string())
@@ -31,6 +34,9 @@ impl Pty {
 
         let shell_cstr = CString::new(shell_path)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid shell path"))?;
+        let cwd_cstr = working_dir
+            .filter(|p| p.is_dir())
+            .and_then(|p| CString::new(p.as_os_str().as_bytes()).ok());
 
         // Build child environment completely before fork() (async-signal-safe in multi-threaded apps)
         let mut env_map: BTreeMap<String, String> = std::env::vars().collect();
@@ -116,6 +122,10 @@ impl Pty {
                     libc::close(slave_fd);
                 }
 
+                if let Some(ref cwd) = cwd_cstr {
+                    libc::chdir(cwd.as_ptr());
+                }
+
                 let argv = [shell_cstr.as_ptr(), std::ptr::null()];
                 libc::execvpe(shell_cstr.as_ptr(), argv.as_ptr(), env_ptrs.as_ptr());
 
@@ -124,8 +134,9 @@ impl Pty {
         }
 
         // === Parent process ===
-        // Keep env_cstrings alive strictly until after fork() returns
+        // Keep env_cstrings and cwd_cstr alive strictly until after fork() returns
         drop(env_cstrings);
+        drop(cwd_cstr);
 
         Ok(Self {
             master_fd,
@@ -183,6 +194,24 @@ impl Pty {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// Resolves the current working directory of the foreground process (or shell) via Linux `/proc`.
+    pub fn current_cwd(&self) -> Option<PathBuf> {
+        let fg_pid = unsafe { libc::tcgetpgrp(self.master_fd) };
+        if fg_pid > 0 {
+            if let Ok(path) = std::fs::read_link(format!("/proc/{fg_pid}/cwd")) {
+                if path.is_dir() {
+                    return Some(path);
+                }
+            }
+        }
+        if let Ok(path) = std::fs::read_link(format!("/proc/{}/cwd", self.child_pid)) {
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
+        None
     }
 
     #[allow(dead_code)]

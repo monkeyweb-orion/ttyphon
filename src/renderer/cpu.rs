@@ -14,6 +14,7 @@ use crate::renderer::{
 };
 use crate::terminal::cell::{CellFlags, Color, CursorShape, Rgb, UnderlineStyle};
 use crate::terminal::palette::Palette;
+use crate::terminal::PromptStatus;
 
 /// CPU framebuffer renderer backed by `softbuffer` (X11 MIT-SHM / Wayland wl_shm).
 /// Works on any Linux machine even without a GPU or Vulkan/OpenGL drivers.
@@ -198,6 +199,27 @@ impl SoftbufferRenderer {
             let cell_y = rect.y + padding_y + (row as u32) * cell_h;
             if cell_y >= clip_bottom {
                 break;
+            }
+
+            if pane.show_prompt_markers {
+                if let Some(status) = term.prompt_marker_at_visible_row(row) {
+                    let marker_color = match status {
+                        PromptStatus::Success => term.palette.ansi[2],
+                        PromptStatus::Failed => term.palette.ansi[1],
+                        PromptStatus::Running => term.palette.cursor,
+                    };
+                    let mh = cell_h.saturating_sub(4).max(2).min(clip_bottom.saturating_sub(cell_y));
+                    Self::fill_rect(
+                        buffer,
+                        fb_w,
+                        fb_h,
+                        rect.x + 1,
+                        (cell_y + 2).min(clip_bottom.saturating_sub(mh)),
+                        3,
+                        mh,
+                        marker_color.to_u32(),
+                    );
+                }
             }
 
             for col in 0..term.cols() {
@@ -1051,9 +1073,9 @@ impl Renderer for SoftbufferRenderer {
             Self::fill_rect(&mut buffer, fb_w, fb_h, div.x, div.y, div.w, div.h, divider_color);
         }
 
-        // Subtle top accent bar on focused pane when multiple panes are open
-        if frame.panes.len() > 1 {
-            if let Some(focused) = frame.panes.iter().find(|p| p.focused) {
+        // Subtle top accent bar on focused pane when multiple panes are open or pane is zoomed
+        if let Some(focused) = frame.panes.iter().find(|p| p.focused) {
+            if frame.panes.len() > 1 || focused.zoomed {
                 Self::fill_rect(
                     &mut buffer,
                     fb_w,

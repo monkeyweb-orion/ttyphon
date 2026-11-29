@@ -34,6 +34,10 @@ allow_osc52 = true
 cursor_style = "block"
 cursor_blink = true
 cursor_blink_interval_ms = 530
+# Inherit active pane working directory when opening new tabs or splits
+inherit_cwd = true
+# Show subtle OSC 133 command status markers on the left edge of prompt lines
+show_prompt_markers = true
 
 [renderer]
 # "auto", "cpu", or "gpu"
@@ -122,6 +126,8 @@ pub struct TerminalConfig {
     pub cursor_style: String,
     pub cursor_blink: bool,
     pub cursor_blink_interval_ms: u64,
+    pub inherit_cwd: bool,
+    pub show_prompt_markers: bool,
 }
 
 impl Default for TerminalConfig {
@@ -133,6 +139,8 @@ impl Default for TerminalConfig {
             cursor_style: "block".to_string(),
             cursor_blink: true,
             cursor_blink_interval_ms: 530,
+            inherit_cwd: true,
+            show_prompt_markers: true,
         }
     }
 }
@@ -429,5 +437,23 @@ mod tests {
         assert_eq!(default_cfg.cursor_shape(), CursorShape::Block);
         assert!(default_cfg.terminal.cursor_blink);
         assert_eq!(default_cfg.terminal.cursor_blink_interval_ms, 530);
+    }
+
+    #[test]
+    fn parses_workspace_and_prompt_options() {
+        let default_cfg = Config::default();
+        assert!(default_cfg.terminal.inherit_cwd);
+        assert!(default_cfg.terminal.show_prompt_markers);
+
+        let cfg: Config = toml::from_str(
+            r#"
+            [terminal]
+            inherit_cwd = false
+            show_prompt_markers = false
+            "#,
+        )
+        .expect("valid workspace options");
+        assert!(!cfg.terminal.inherit_cwd);
+        assert!(!cfg.terminal.show_prompt_markers);
     }
 }

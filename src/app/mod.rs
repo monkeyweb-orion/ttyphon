@@ -3,7 +3,7 @@ mod ipc_handler;
 
 use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
@@ -25,9 +25,10 @@ use crate::pty::Pty;
 use crate::renderer::{compute_grid_size, pixel_to_cell_in_rect, Renderer, DIVIDER_PX};
 use crate::terminal::palette::Palette;
 use crate::terminal::{MouseMode, SearchMatch, Terminal};
-use crate::workspace::{Pane, PaneId, Rect, Workspace};
+use crate::workspace::{DividerHandle, Pane, PaneId, Rect, SplitDirection, Workspace};
 
 pub(super) const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
+pub(super) const DIVIDER_HIT_MARGIN_PX: u32 = 4;
 const CONFIG_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub(super) const SYNC_OUTPUT_MAX_WAIT: Duration = Duration::from_millis(100);
 const NOTIFICATION_COOLDOWN: Duration = Duration::from_millis(1500);
@@ -92,10 +93,12 @@ pub struct App {
     pub(super) sync_started_at: Option<Instant>,
     pub(super) last_notification_at: Option<Instant>,
 
-    // Pointer / selection / mouse tracking state
+    // Pointer / selection / mouse tracking / split divider drag state
     pub(super) cursor_px: (f64, f64),
     pub(super) cursor_icon: CursorIcon,
     pub(super) selecting_pane: Option<PaneId>,
+    pub(super) dragging_divider: Option<DividerHandle>,
+    pub(super) last_divider_click: Option<(Vec<bool>, Instant)>,
     pub(super) active_mouse_button: Option<u8>,
     pub(super) last_reported_cell: Option<(usize, usize)>,
     pub(super) last_click_time: Option<Instant>,
@@ -139,6 +142,8 @@ impl App {
             cursor_px: (0.0, 0.0),
             cursor_icon: CursorIcon::Text,
             selecting_pane: None,
+            dragging_divider: None,
+            last_divider_click: None,
             active_mouse_button: None,
             last_reported_cell: None,
             last_click_time: None,
@@ -200,7 +205,28 @@ impl App {
         }
     }
 
-    pub(super) fn spawn_pane(&mut self, cols: usize, rows: usize) -> Result<Pane, String> {
+    /// Resolves the active pane's current working directory for inheriting in new tabs/splits.
+    /// Prefers OSC 7 (`terminal.cwd`) and falls back to Linux `/proc/<pid>/cwd`.
+    pub(super) fn active_pane_cwd(&self) -> Option<PathBuf> {
+        if !self.config.terminal.inherit_cwd {
+            return None;
+        }
+        let pane = self.workspace.active_pane()?;
+        if let Some(ref osc_cwd) = pane.terminal.cwd {
+            let p = PathBuf::from(osc_cwd);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+        pane.pty.current_cwd()
+    }
+
+    pub(super) fn spawn_pane(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        working_dir: Option<&Path>,
+    ) -> Result<Pane, String> {
         let pane_id = self.workspace.alloc_pane_id();
         let sock_str = self
             .ipc_server
@@ -213,6 +239,7 @@ impl App {
             rows as u16,
             self.config.shell_override(),
             sock_str.as_deref(),
+            working_dir,
         )
         .map_err(|e| format!("Failed to spawn PTY: {e}"))?;
 
@@ -375,11 +402,30 @@ impl App {
             .hyperlink_at(row, col)
     }
 
+    pub(super) fn hit_test_divider(&self, px: f64, py: f64) -> Option<DividerHandle> {
+        let tab = self.workspace.active_tab()?;
+        let bounds = self.workspace_bounds();
+        tab.hit_test_divider(px, py, bounds, DIVIDER_PX, DIVIDER_HIT_MARGIN_PX)
+    }
+
     pub(super) fn update_cursor_icon(&mut self) {
         let top_chrome = (self.menu_bar_height() + self.tab_bar_height()) as f64;
         let desired =
-            if self.preferences.open || self.menu.is_popup_open() || self.cursor_px.1 < top_chrome {
+            if let Some(ref handle) = self.dragging_divider {
+                match handle.direction {
+                    SplitDirection::Horizontal => CursorIcon::EwResize,
+                    SplitDirection::Vertical => CursorIcon::NsResize,
+                }
+            } else if self.preferences.open
+                || self.menu.is_popup_open()
+                || self.cursor_px.1 < top_chrome
+            {
                 CursorIcon::Default
+            } else if let Some(handle) = self.hit_test_divider(self.cursor_px.0, self.cursor_px.1) {
+                match handle.direction {
+                    SplitDirection::Horizontal => CursorIcon::EwResize,
+                    SplitDirection::Vertical => CursorIcon::NsResize,
+                }
             } else if self.modifiers.control_key() && self.hyperlink_under_cursor().is_some() {
                 CursorIcon::Pointer
             } else {

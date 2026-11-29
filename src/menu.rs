@@ -18,6 +18,8 @@ pub enum MenuAction {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    TogglePaneZoom,
+    EqualizeSplits,
     ToggleMenuBar,
     ResetTerminal,
     ToggleIpc,
@@ -120,6 +122,17 @@ fn category_entries(idx: usize, s: &'static Strings) -> Vec<MenuEntry> {
             },
             MenuEntry::Separator,
             MenuEntry::Item {
+                label: s.act_toggle_pane_zoom,
+                shortcut: "Ctrl+Shift+Z",
+                action: MenuAction::TogglePaneZoom,
+            },
+            MenuEntry::Item {
+                label: s.act_equalize_splits,
+                shortcut: "Ctrl+Alt+0",
+                action: MenuAction::EqualizeSplits,
+            },
+            MenuEntry::Separator,
+            MenuEntry::Item {
                 label: s.act_hide_menu_bar,
                 shortcut: "",
                 action: MenuAction::ToggleMenuBar,
@@ -173,6 +186,16 @@ fn context_entries(s: &'static Strings) -> Vec<MenuEntry> {
             label: s.act_split_v,
             shortcut: "Ctrl+Shift+E",
             action: MenuAction::SplitVertical,
+        },
+        MenuEntry::Item {
+            label: s.act_toggle_pane_zoom,
+            shortcut: "Ctrl+Shift+Z",
+            action: MenuAction::TogglePaneZoom,
+        },
+        MenuEntry::Item {
+            label: s.act_equalize_splits,
+            shortcut: "Ctrl+Alt+0",
+            action: MenuAction::EqualizeSplits,
         },
         MenuEntry::Separator,
         MenuEntry::Item {
