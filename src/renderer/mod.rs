@@ -38,6 +38,9 @@ pub struct PaneRenderView<'a> {
     pub terminal: &'a Terminal,
     pub rect: Rect,
     pub focused: bool,
+    pub window_focused: bool,
+    pub cursor_visible_phase: bool,
+    pub ime_preedit: Option<&'a str>,
     pub search_matches: &'a [SearchMatch],
     pub current_match: Option<usize>,
 }
@@ -150,6 +153,28 @@ pub fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
 pub const SEARCH_MATCH_BG: Rgb = Rgb::new(0x7A, 0x5C, 0x29);
 pub const SEARCH_CURRENT_BG: Rgb = Rgb::new(0xFF, 0x9E, 0x64);
 pub const SEARCH_CURRENT_FG: Rgb = Rgb::new(0x15, 0x16, 0x1E);
+
+/// Generates an anti-aliased alpha mask (`width * height` bytes) of one full sine-wave period
+/// for `UnderlineStyle::Curly`, shared between the GPU atlas and CPU renderer.
+pub fn rasterize_curly_mask(width: u32, height: u32) -> Vec<u8> {
+    let w = width.max(2) as usize;
+    let h = height.max(3) as usize;
+    let mut mask = vec![0u8; w * h];
+    let mid = (h as f32 - 1.0) * 0.5;
+    let amp = ((h as f32 - 1.0) * 0.42).max(0.75);
+    let thickness = (h as f32 * 0.24).clamp(0.65, 1.25);
+
+    for x in 0..w {
+        let phase = (x as f32 + 0.5) / (w as f32) * std::f32::consts::TAU;
+        let center_y = mid + phase.sin() * amp;
+        for y in 0..h {
+            let dist = (y as f32 - center_y).abs();
+            let cov = (thickness + 0.55 - dist).clamp(0.0, 1.0);
+            mask[y * w + x] = (cov * 255.0).round() as u8;
+        }
+    }
+    mask
+}
 
 /// Creates both the window and the best renderer backend for the current machine.
 pub fn create_window_and_renderer(

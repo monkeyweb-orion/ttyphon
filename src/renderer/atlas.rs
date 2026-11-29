@@ -1,15 +1,15 @@
 use std::collections::HashMap;
 
 use crate::renderer::font::FontAtlas;
+use crate::renderer::rasterize_curly_mask;
 
 pub const ATLAS_SIZE: u32 = 2048;
 const GLYPH_PAD: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct AtlasKey {
-    ch: char,
-    bold: bool,
-    italic: bool,
+enum AtlasKey {
+    Glyph { ch: char, bold: bool, italic: bool },
+    Curly { width: u32, height: u32 },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -37,7 +37,8 @@ pub struct PendingUpload {
 
 /// Shelf-based 2D texture packer for an RGBA8 GPU Glyph Atlas.
 /// Reserves pixel `(0, 0)` as a solid `(255, 255, 255, 255)` white texel so solid quads,
-/// tinted monochrome text glyphs, and full-color RGBA emojis all render in 1 single draw call.
+/// tinted monochrome text glyphs, procedural curly underlines, and full-color RGBA emojis
+/// all render in 1 single draw call.
 pub struct GlyphAtlasPacker {
     size: u32,
     cursor_x: u32,
@@ -80,27 +81,17 @@ impl GlyphAtlasPacker {
         self.needs_full_clear = true;
     }
 
-    /// Looks up or packs a rasterized RGBA8 glyph, returning its UV entry and an optional
-    /// sub-texture upload if it was newly inserted.
-    pub fn get_or_pack(
+    #[allow(clippy::too_many_arguments)]
+    fn pack_rgba(
         &mut self,
-        font: &mut FontAtlas,
-        ch: char,
-        bold: bool,
-        italic: bool,
+        key: AtlasKey,
+        gw: u32,
+        gh: u32,
+        left: i32,
+        top: i32,
+        is_color: bool,
+        rgba_pixels: Vec<u8>,
     ) -> (AtlasEntry, Option<PendingUpload>) {
-        let key = AtlasKey { ch, bold, italic };
-        if let Some(&entry) = self.entries.get(&key) {
-            return (entry, None);
-        }
-
-        let glyph = font.rasterize(ch, bold, italic);
-        let gw = glyph.width as u32;
-        let gh = glyph.height as u32;
-        let left = glyph.left;
-        let top = glyph.top;
-        let is_color = glyph.is_color;
-
         if gw == 0 || gh == 0 {
             let entry = AtlasEntry {
                 u0: 0.0,
@@ -116,8 +107,6 @@ impl GlyphAtlasPacker {
             self.entries.insert(key, entry);
             return (entry, None);
         }
-
-        let rgba_pixels = glyph.rgba.clone();
 
         if self.cursor_x + gw + GLYPH_PAD > self.size {
             self.cursor_x = 0;
@@ -157,6 +146,53 @@ impl GlyphAtlasPacker {
         };
         (entry, Some(upload))
     }
+
+    /// Looks up or packs a rasterized RGBA8 glyph, returning its UV entry and an optional
+    /// sub-texture upload if it was newly inserted.
+    pub fn get_or_pack(
+        &mut self,
+        font: &mut FontAtlas,
+        ch: char,
+        bold: bool,
+        italic: bool,
+    ) -> (AtlasEntry, Option<PendingUpload>) {
+        let key = AtlasKey::Glyph { ch, bold, italic };
+        if let Some(&entry) = self.entries.get(&key) {
+            return (entry, None);
+        }
+
+        let glyph = font.rasterize(ch, bold, italic);
+        let gw = glyph.width as u32;
+        let gh = glyph.height as u32;
+        let left = glyph.left;
+        let top = glyph.top;
+        let is_color = glyph.is_color;
+        let rgba_pixels = glyph.rgba.clone();
+
+        self.pack_rgba(key, gw, gh, left, top, is_color, rgba_pixels)
+    }
+
+    /// Looks up or packs an anti-aliased procedural curly underline sprite for `(width, height)`.
+    pub fn get_or_pack_curly(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> (AtlasEntry, Option<PendingUpload>) {
+        let width = width.max(2);
+        let height = height.max(3);
+        let key = AtlasKey::Curly { width, height };
+        if let Some(&entry) = self.entries.get(&key) {
+            return (entry, None);
+        }
+
+        let mask = rasterize_curly_mask(width, height);
+        let mut rgba = Vec::with_capacity(mask.len() * 4);
+        for a in mask {
+            rgba.extend_from_slice(&[255, 255, 255, a]);
+        }
+
+        self.pack_rgba(key, width, height, 0, 0, false, rgba)
+    }
 }
 
 #[cfg(test)]
@@ -170,5 +206,23 @@ mod tests {
         assert!(u > 0.0 && u < 0.01);
         assert_eq!(u, v);
         assert!(packer.needs_full_clear);
+    }
+
+    #[test]
+    fn packs_curly_underline_sprite() {
+        let mut packer = GlyphAtlasPacker::new(ATLAS_SIZE);
+        let (entry1, upload1) = packer.get_or_pack_curly(9, 4);
+        assert_eq!(entry1.width, 9);
+        assert_eq!(entry1.height, 4);
+        assert!(entry1.du > 0.0 && entry1.dv > 0.0);
+        let up = upload1.expect("first pack uploads pixels");
+        assert_eq!(up.rgba_pixels.len(), 9 * 4 * 4);
+        assert!(up.rgba_pixels.iter().skip(3).step_by(4).any(|&a| a > 128));
+
+        // Second lookup is cached
+        let (entry2, upload2) = packer.get_or_pack_curly(9, 4);
+        assert!(upload2.is_none());
+        assert_eq!(entry1.u0, entry2.u0);
+        assert_eq!(entry1.v0, entry2.v0);
     }
 }

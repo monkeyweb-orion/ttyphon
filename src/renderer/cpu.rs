@@ -8,10 +8,11 @@ use crate::menu::{MenuEntry, MenuRenderData};
 use crate::preferences::PreferencesRenderData;
 use crate::renderer::font::FontAtlas;
 use crate::renderer::{
-    match_highlight_at, mix_rgb, PaneRenderView, RenderFrame, Renderer, RendererOptions,
-    SearchOverlay, TabBarItem, SEARCH_CURRENT_BG, SEARCH_CURRENT_FG, SEARCH_MATCH_BG,
+    match_highlight_at, mix_rgb, rasterize_curly_mask, PaneRenderView, RenderFrame, Renderer,
+    RendererOptions, SearchOverlay, TabBarItem, SEARCH_CURRENT_BG, SEARCH_CURRENT_FG,
+    SEARCH_MATCH_BG,
 };
-use crate::terminal::cell::{CellFlags, Color, Rgb};
+use crate::terminal::cell::{CellFlags, Color, CursorShape, Rgb, UnderlineStyle};
 use crate::terminal::palette::Palette;
 
 /// CPU framebuffer renderer backed by `softbuffer` (X11 MIT-SHM / Wayland wl_shm).
@@ -20,6 +21,7 @@ pub struct SoftbufferRenderer {
     _context: Context<Arc<Window>>,
     surface: Surface<Arc<Window>, Arc<Window>>,
     font: FontAtlas,
+    curly_cache: Option<(u32, u32, Vec<u8>)>,
     width: u32,
     height: u32,
     padding_x: u32,
@@ -50,6 +52,7 @@ impl SoftbufferRenderer {
             _context: context,
             surface,
             font,
+            curly_cache: None,
             width,
             height,
             padding_x: options.padding_x,
@@ -171,6 +174,7 @@ impl SoftbufferRenderer {
     #[allow(clippy::too_many_arguments)]
     fn render_pane(
         font: &mut FontAtlas,
+        curly_cache: &mut Option<(u32, u32, Vec<u8>)>,
         buffer: &mut [u32],
         fb_w: u32,
         fb_h: u32,
@@ -188,6 +192,7 @@ impl SoftbufferRenderer {
 
         let cursor = term.cursor();
         let show_cursor = cursor.visible && term.scroll_offset() == 0;
+        let cursor_active = pane.focused && pane.window_focused;
 
         for row in 0..term.rows() {
             let cell_y = rect.y + padding_y + (row as u32) * cell_h;
@@ -209,6 +214,7 @@ impl SoftbufferRenderer {
                 let is_wide = cell.flags.contains(CellFlags::WIDE_CHAR);
                 let draw_w = (if is_wide { cell_w * 2 } else { cell_w })
                     .min(clip_right.saturating_sub(cell_x));
+                let draw_h = cell_h.min(clip_bottom.saturating_sub(cell_y));
 
                 let mut fg_rgb = term.palette.resolve(cell.fg);
                 let mut bg_rgb = term.palette.resolve(cell.bg);
@@ -236,8 +242,12 @@ impl SoftbufferRenderer {
                     pane.current_match,
                 );
                 let is_cursor = show_cursor && row == cursor.row && col == cursor.col;
+                let block_cursor_active = is_cursor
+                    && cursor_active
+                    && pane.cursor_visible_phase
+                    && cursor.shape == CursorShape::Block;
 
-                if is_cursor && pane.focused {
+                if block_cursor_active {
                     bg_rgb = term.palette.cursor;
                     fg_rgb = term.palette.default_bg;
                 } else if let Some(is_current) = search_hit {
@@ -253,18 +263,8 @@ impl SoftbufferRenderer {
                 }
 
                 let bg_u32 = bg_rgb.to_u32();
-                if bg_u32 != default_bg || (is_cursor && pane.focused) || is_selected || search_hit.is_some() {
-                    Self::fill_rect(buffer, fb_w, fb_h, cell_x, cell_y, draw_w, cell_h.min(clip_bottom - cell_y), bg_u32);
-                }
-
-                // Hollow outline cursor on unfocused panes
-                if is_cursor && !pane.focused {
-                    let c_u32 = term.palette.cursor.to_u32();
-                    let ch = cell_h.min(clip_bottom - cell_y);
-                    Self::fill_rect(buffer, fb_w, fb_h, cell_x, cell_y, draw_w, 1, c_u32);
-                    Self::fill_rect(buffer, fb_w, fb_h, cell_x, cell_y + ch.saturating_sub(1), draw_w, 1, c_u32);
-                    Self::fill_rect(buffer, fb_w, fb_h, cell_x, cell_y, 1, ch, c_u32);
-                    Self::fill_rect(buffer, fb_w, fb_h, cell_x + draw_w.saturating_sub(1), cell_y, 1, ch, c_u32);
+                if bg_u32 != default_bg || block_cursor_active || is_selected || search_hit.is_some() {
+                    Self::fill_rect(buffer, fb_w, fb_h, cell_x, cell_y, draw_w, draw_h, bg_u32);
                 }
 
                 if cell.ch != ' ' && !cell.flags.contains(CellFlags::HIDDEN) {
@@ -304,15 +304,180 @@ impl SoftbufferRenderer {
                     }
                 }
 
-                if cell.flags.contains(CellFlags::UNDERLINE) || cell.link_id != 0 {
+                let mut ul_style = cell.flags.underline_style();
+                if ul_style == UnderlineStyle::None && cell.link_id != 0 {
+                    ul_style = UnderlineStyle::Single;
+                }
+                if ul_style != UnderlineStyle::None {
+                    let ul_color = cell
+                        .underline_color
+                        .map(|c| term.palette.resolve(c))
+                        .unwrap_or(fg_rgb);
+                    let ul_u32 = ul_color.to_u32();
                     let ul_y = (cell_y as i32 + baseline + 2)
                         .clamp(rect.y as i32, clip_bottom as i32 - 1) as u32;
-                    Self::fill_rect(buffer, fb_w, fb_h, cell_x, ul_y, draw_w, 1, fg_rgb.to_u32());
+                    match ul_style {
+                        UnderlineStyle::None => {}
+                        UnderlineStyle::Single => {
+                            Self::fill_rect(buffer, fb_w, fb_h, cell_x, ul_y, draw_w, 1, ul_u32);
+                        }
+                        UnderlineStyle::Double => {
+                            let y1 = ul_y.saturating_sub(1).max(cell_y);
+                            let y2 = (ul_y + 1).min(clip_bottom.saturating_sub(1));
+                            Self::fill_rect(buffer, fb_w, fb_h, cell_x, y1, draw_w, 1, ul_u32);
+                            Self::fill_rect(buffer, fb_w, fb_h, cell_x, y2, draw_w, 1, ul_u32);
+                        }
+                        UnderlineStyle::Dotted => {
+                            let mut x = cell_x;
+                            let end_x = cell_x + draw_w;
+                            while x < end_x {
+                                if x.is_multiple_of(3) {
+                                    Self::fill_rect(buffer, fb_w, fb_h, x, ul_y, 1, 1, ul_u32);
+                                }
+                                x += 1;
+                            }
+                        }
+                        UnderlineStyle::Dashed => {
+                            let dash_w = (cell_w / 2).max(3).min(draw_w);
+                            Self::fill_rect(buffer, fb_w, fb_h, cell_x, ul_y, dash_w, 1, ul_u32);
+                            if is_wide && draw_w > cell_w {
+                                let x2 = cell_x + cell_w;
+                                let w2 = dash_w.min((cell_x + draw_w).saturating_sub(x2));
+                                Self::fill_rect(buffer, fb_w, fb_h, x2, ul_y, w2, 1, ul_u32);
+                            }
+                        }
+                        UnderlineStyle::Curly => {
+                            let wave_w = cell_w.max(2);
+                            let wave_h = (cell_h / 5).clamp(3, 5);
+                            let needs_regen = match curly_cache {
+                                Some((cw, ch, _)) => *cw != wave_w || *ch != wave_h,
+                                None => true,
+                            };
+                            if needs_regen {
+                                *curly_cache =
+                                    Some((wave_w, wave_h, rasterize_curly_mask(wave_w, wave_h)));
+                            }
+                            if let Some((_, _, ref mask)) = curly_cache {
+                                let wave_y = ul_y
+                                    .saturating_sub(wave_h / 2)
+                                    .min(clip_bottom.saturating_sub(wave_h));
+                                for wy in 0..wave_h {
+                                    let py = wave_y + wy;
+                                    if py >= clip_bottom || py >= fb_h {
+                                        break;
+                                    }
+                                    let row_off = (py * fb_w) as usize;
+                                    let mask_row = (wy * wave_w) as usize;
+                                    for dx in 0..draw_w {
+                                        let px = cell_x + dx;
+                                        if px >= clip_right || px >= fb_w {
+                                            break;
+                                        }
+                                        let alpha = mask[mask_row + (dx % wave_w) as usize];
+                                        if alpha > 0 {
+                                            let idx = row_off + px as usize;
+                                            buffer[idx] =
+                                                Self::blend_pixel(buffer[idx], ul_color, alpha);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if cell.flags.contains(CellFlags::STRIKETHROUGH) {
                     let st_y = (cell_y + cell_h / 2).min(clip_bottom.saturating_sub(1));
                     Self::fill_rect(buffer, fb_w, fb_h, cell_x, st_y, draw_w, 1, fg_rgb.to_u32());
+                }
+
+                if is_cursor {
+                    if cursor_active {
+                        if pane.cursor_visible_phase {
+                            let c_u32 = term.palette.cursor.to_u32();
+                            match cursor.shape {
+                                CursorShape::Block => {}
+                                CursorShape::Bar => {
+                                    let bar_w = (cell_w / 6).clamp(2, 3).min(draw_w);
+                                    Self::fill_rect(
+                                        buffer, fb_w, fb_h, cell_x, cell_y, bar_w, draw_h, c_u32,
+                                    );
+                                }
+                                CursorShape::Underline => {
+                                    let bar_h = (cell_h / 8).clamp(2, 3).min(draw_h);
+                                    Self::fill_rect(
+                                        buffer,
+                                        fb_w,
+                                        fb_h,
+                                        cell_x,
+                                        cell_y + draw_h.saturating_sub(bar_h),
+                                        draw_w,
+                                        bar_h,
+                                        c_u32,
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        let c = term.palette.cursor;
+                        match cursor.shape {
+                            CursorShape::Block => {
+                                let c_u32 = c.to_u32();
+                                Self::fill_rect(buffer, fb_w, fb_h, cell_x, cell_y, draw_w, 1, c_u32);
+                                Self::fill_rect(buffer, fb_w, fb_h, cell_x, cell_y + draw_h.saturating_sub(1), draw_w, 1, c_u32);
+                                Self::fill_rect(buffer, fb_w, fb_h, cell_x, cell_y, 1, draw_h, c_u32);
+                                Self::fill_rect(buffer, fb_w, fb_h, cell_x + draw_w.saturating_sub(1), cell_y, 1, draw_h, c_u32);
+                            }
+                            CursorShape::Bar => {
+                                let muted = mix_rgb(term.palette.default_bg, c, 0.55).to_u32();
+                                Self::fill_rect(buffer, fb_w, fb_h, cell_x, cell_y, 1, draw_h, muted);
+                            }
+                            CursorShape::Underline => {
+                                let muted = mix_rgb(term.palette.default_bg, c, 0.55).to_u32();
+                                Self::fill_rect(buffer, fb_w, fb_h, cell_x, cell_y + draw_h.saturating_sub(1), draw_w, 1, muted);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Inline IME preedit composition overlay anchored at the active cursor
+        if pane.focused && pane.window_focused && term.scroll_offset() == 0 {
+            if let Some(preedit) = pane.ime_preedit.filter(|s| !s.is_empty()) {
+                let cx0 = rect.x + padding_x + (cursor.col as u32) * cell_w;
+                let cy0 = rect.y + padding_y + (cursor.row as u32) * cell_h;
+                if cx0 < clip_right && cy0 < clip_bottom {
+                    let cols_needed: u32 = preedit
+                        .chars()
+                        .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1).max(1) as u32)
+                        .sum();
+                    let box_w = (cols_needed * cell_w).min(clip_right.saturating_sub(cx0));
+                    let box_h = cell_h.min(clip_bottom.saturating_sub(cy0));
+                    let pre_bg = mix_rgb(term.palette.default_bg, term.palette.cursor, 0.24);
+                    Self::fill_rect(buffer, fb_w, fb_h, cx0, cy0, box_w, box_h, pre_bg.to_u32());
+                    Self::fill_rect(
+                        buffer,
+                        fb_w,
+                        fb_h,
+                        cx0,
+                        cy0 + box_h.saturating_sub(2),
+                        box_w,
+                        2.min(box_h),
+                        term.palette.cursor.to_u32(),
+                    );
+                    Self::draw_text_line(
+                        font,
+                        buffer,
+                        fb_w,
+                        fb_h,
+                        cx0,
+                        cy0,
+                        clip_right,
+                        preedit,
+                        term.palette.default_fg,
+                        false,
+                    );
                 }
             }
         }
@@ -869,6 +1034,7 @@ impl Renderer for SoftbufferRenderer {
         for pane in frame.panes {
             Self::render_pane(
                 &mut self.font,
+                &mut self.curly_cache,
                 &mut buffer,
                 fb_w,
                 fb_h,

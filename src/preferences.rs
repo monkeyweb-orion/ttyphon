@@ -4,6 +4,7 @@ use crate::workspace::Rect;
 
 const PADDING_CHOICES: &[u32] = &[0, 4, 8, 12, 16, 24];
 const SCROLLBACK_CHOICES: &[usize] = &[2_000, 5_000, 10_000, 25_000, 50_000];
+const CURSOR_STYLE_CHOICES: &[&str] = &["block", "bar", "underline"];
 const BACKEND_CHOICES: &[&str] = &["auto", "gpu", "cpu"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +15,8 @@ pub enum PrefField {
     FontSize,
     Padding,
     Scrollback,
+    CursorStyle,
+    CursorBlink,
     ShowMenuBar,
     RendererBackend,
     AllowOsc52,
@@ -28,6 +31,8 @@ const PREF_FIELDS: &[PrefField] = &[
     PrefField::FontSize,
     PrefField::Padding,
     PrefField::Scrollback,
+    PrefField::CursorStyle,
+    PrefField::CursorBlink,
     PrefField::ShowMenuBar,
     PrefField::RendererBackend,
     PrefField::AllowOsc52,
@@ -308,6 +313,17 @@ impl PreferencesState {
                 let next = (cur + dir).rem_euclid(SCROLLBACK_CHOICES.len() as isize) as usize;
                 config.terminal.scrollback = SCROLLBACK_CHOICES[next];
             }
+            PrefField::CursorStyle => {
+                let cur = CURSOR_STYLE_CHOICES
+                    .iter()
+                    .position(|&c| c.eq_ignore_ascii_case(&config.terminal.cursor_style))
+                    .unwrap_or(0) as isize;
+                let next = (cur + dir).rem_euclid(CURSOR_STYLE_CHOICES.len() as isize) as usize;
+                config.terminal.cursor_style = CURSOR_STYLE_CHOICES[next].to_string();
+            }
+            PrefField::CursorBlink => {
+                config.terminal.cursor_blink = !config.terminal.cursor_blink;
+            }
             PrefField::ShowMenuBar => {
                 config.window.show_menu_bar = !config.window.show_menu_bar;
             }
@@ -340,6 +356,8 @@ fn field_label(field: PrefField, s: &'static Strings) -> &'static str {
         PrefField::FontSize => s.pref_font_size,
         PrefField::Padding => s.pref_padding,
         PrefField::Scrollback => s.pref_scrollback,
+        PrefField::CursorStyle => s.pref_cursor_style,
+        PrefField::CursorBlink => s.pref_cursor_blink,
         PrefField::ShowMenuBar => s.pref_menu_bar,
         PrefField::RendererBackend => s.pref_renderer,
         PrefField::AllowOsc52 => s.pref_osc52,
@@ -380,6 +398,12 @@ fn format_field_value(
         PrefField::FontSize => format!("{:.0} px", config.font.size),
         PrefField::Padding => format!("{} px", config.window.padding_x),
         PrefField::Scrollback => format!("{} {}", config.terminal.scrollback, s.val_lines_suffix),
+        PrefField::CursorStyle => match config.cursor_shape() {
+            crate::terminal::cell::CursorShape::Block => s.val_cursor_block.to_string(),
+            crate::terminal::cell::CursorShape::Bar => s.val_cursor_bar.to_string(),
+            crate::terminal::cell::CursorShape::Underline => s.val_cursor_underline.to_string(),
+        },
+        PrefField::CursorBlink => on_off(config.terminal.cursor_blink, s),
         PrefField::ShowMenuBar => on_off(config.window.show_menu_bar, s),
         PrefField::RendererBackend => config.renderer.backend.to_ascii_uppercase(),
         PrefField::AllowOsc52 => on_off(config.terminal.allow_osc52, s),
@@ -424,5 +448,29 @@ mod tests {
         prefs.move_selection(1);
         prefs.adjust_selected(1, &mut cfg);
         assert_eq!(cfg.font.size, 16.0);
+    }
+
+    #[test]
+    fn cycles_cursor_preferences() {
+        let mut cfg = Config::default();
+        let mut prefs = PreferencesState::default();
+        prefs.open_with_fonts(Vec::new());
+
+        // Jump to CursorStyle (index 6) and cycle block -> bar -> underline -> block
+        prefs.selected_idx = 6;
+        assert_eq!(prefs.adjust_selected(1, &mut cfg), PrefOutcome::ConfigChanged);
+        assert_eq!(cfg.terminal.cursor_style, "bar");
+        prefs.adjust_selected(1, &mut cfg);
+        assert_eq!(cfg.terminal.cursor_style, "underline");
+        prefs.adjust_selected(1, &mut cfg);
+        assert_eq!(cfg.terminal.cursor_style, "block");
+
+        // CursorBlink (index 7): true -> false -> true
+        prefs.move_selection(1);
+        assert!(cfg.terminal.cursor_blink);
+        prefs.adjust_selected(1, &mut cfg);
+        assert!(!cfg.terminal.cursor_blink);
+        prefs.adjust_selected(1, &mut cfg);
+        assert!(cfg.terminal.cursor_blink);
     }
 }

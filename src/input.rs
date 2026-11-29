@@ -31,13 +31,27 @@ pub enum InputAction {
 /// Translates a winit keyboard press + active modifiers into either a local shortcut
 /// or the VT/ANSI byte sequence expected by Linux shells and terminal applications.
 pub fn translate_key(event: &KeyEvent, mods: ModifiersState, modes: TerminalModes) -> InputAction {
+    translate_key_parts(
+        &event.logical_key,
+        event.text.as_deref(),
+        mods,
+        modes,
+    )
+}
+
+pub(crate) fn translate_key_parts(
+    logical_key: &Key,
+    event_text: Option<&str>,
+    mods: ModifiersState,
+    modes: TerminalModes,
+) -> InputAction {
     let ctrl = mods.control_key();
     let alt = mods.alt_key();
     let shift = mods.shift_key();
 
     // Ctrl+Shift shortcuts (clipboard, tabs, splits, search, pane focus)
     if ctrl && shift && !alt {
-        match &event.logical_key {
+        match logical_key {
             Key::Character(s) => match s.to_ascii_lowercase().as_str() {
                 "c" => return InputAction::Copy,
                 "v" => return InputAction::Paste,
@@ -59,13 +73,13 @@ pub fn translate_key(event: &KeyEvent, mods: ModifiersState, modes: TerminalMode
     }
 
     // Ctrl+Tab -> Next tab
-    if ctrl && !shift && !alt && matches!(event.logical_key, Key::Named(NamedKey::Tab)) {
+    if ctrl && !shift && !alt && matches!(logical_key, Key::Named(NamedKey::Tab)) {
         return InputAction::NextTab;
     }
 
     // Alt+1..9 -> Direct tab selection (falls back to shell if only 1 tab is open)
     if alt && !ctrl && !shift {
-        if let Key::Character(ref s) = event.logical_key {
+        if let Key::Character(ref s) = logical_key {
             if let Some(ch) = s.chars().next() {
                 if ('1'..='9').contains(&ch) && s.len() == 1 {
                     return InputAction::SelectTab((ch as usize) - ('1' as usize));
@@ -75,7 +89,7 @@ pub fn translate_key(event: &KeyEvent, mods: ModifiersState, modes: TerminalMode
     }
 
     if shift && !ctrl && !alt {
-        match &event.logical_key {
+        match logical_key {
             Key::Named(NamedKey::Insert) => return InputAction::Paste,
             Key::Named(NamedKey::PageUp) => return InputAction::ScrollUp(10),
             Key::Named(NamedKey::PageDown) => return InputAction::ScrollDown(10),
@@ -85,7 +99,7 @@ pub fn translate_key(event: &KeyEvent, mods: ModifiersState, modes: TerminalMode
 
     // Font zoom & Preferences (Ctrl+,) shortcuts
     if ctrl && !alt {
-        if let Key::Character(ref s) = event.logical_key {
+        if let Key::Character(ref s) = logical_key {
             match s.as_str() {
                 "+" | "=" => return InputAction::ZoomIn,
                 "-" => return InputAction::ZoomOut,
@@ -100,7 +114,7 @@ pub fn translate_key(event: &KeyEvent, mods: ModifiersState, modes: TerminalMode
     let xterm_mod = 1 + (shift as u8) + ((alt as u8) * 2) + ((ctrl as u8) * 4);
     let kitty_disambiguate = (modes.kitty_keyboard_flags & 1) != 0;
 
-    match &event.logical_key {
+    match logical_key {
         Key::Named(named) => {
             // Kitty Keyboard Protocol (CSI u) disambiguation for Enter, Esc, Tab, Backspace
             if kitty_disambiguate {
@@ -194,12 +208,7 @@ pub fn translate_key(event: &KeyEvent, mods: ModifiersState, modes: TerminalMode
                 }
             }
 
-            let text = event
-                .text
-                .as_ref()
-                .map(|t| t.as_str())
-                .filter(|t| !t.is_empty())
-                .unwrap_or(s.as_str());
+            let text = event_text.filter(|t| !t.is_empty()).unwrap_or(s.as_str());
 
             let mut out = Vec::with_capacity(text.len() + 1);
             if alt {
@@ -208,8 +217,9 @@ pub fn translate_key(event: &KeyEvent, mods: ModifiersState, modes: TerminalMode
             out.extend_from_slice(text.as_bytes());
             InputAction::SendBytes(out)
         }
+        Key::Dead(_) => InputAction::None,
         _ => {
-            if let Some(ref text) = event.text {
+            if let Some(text) = event_text {
                 if !text.is_empty() {
                     return InputAction::SendBytes(text.as_bytes().to_vec());
                 }
@@ -352,5 +362,24 @@ mod tests {
         let legacy_press =
             encode_mouse_event(0, 0, 0, true, false, ModifiersState::empty(), false).unwrap();
         assert_eq!(legacy_press, vec![0x1B, b'[', b'M', 32, 33, 33]);
+    }
+
+    #[test]
+    fn ignores_dead_keys_for_ime_composition() {
+        let action = translate_key_parts(
+            &Key::Dead(Some('´')),
+            Some("´"),
+            ModifiersState::empty(),
+            TerminalModes::default(),
+        );
+        assert_eq!(action, InputAction::None);
+
+        let action_none = translate_key_parts(
+            &Key::Dead(None),
+            None,
+            ModifiersState::empty(),
+            TerminalModes::default(),
+        );
+        assert_eq!(action_none, InputAction::None);
     }
 }

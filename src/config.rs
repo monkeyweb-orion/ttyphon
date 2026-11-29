@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::renderer::RendererPreference;
-use crate::terminal::cell::Rgb;
+use crate::terminal::cell::{CursorShape, Rgb};
 use crate::terminal::palette::Palette;
 
 pub const DEFAULT_CONFIG_TOML: &str = r##"# ttyphon configuration (~/.config/ttyphon/ttyphon.toml)
@@ -30,6 +30,10 @@ shell = ""
 scrollback = 10000
 # Allow terminal apps (e.g. tmux/neovim) to write to clipboard via OSC 52
 allow_osc52 = true
+# Default cursor shape: "block", "bar", or "underline"
+cursor_style = "block"
+cursor_blink = true
+cursor_blink_interval_ms = 530
 
 [renderer]
 # "auto", "cpu", or "gpu"
@@ -115,6 +119,9 @@ pub struct TerminalConfig {
     pub shell: String,
     pub scrollback: usize,
     pub allow_osc52: bool,
+    pub cursor_style: String,
+    pub cursor_blink: bool,
+    pub cursor_blink_interval_ms: u64,
 }
 
 impl Default for TerminalConfig {
@@ -123,6 +130,9 @@ impl Default for TerminalConfig {
             shell: String::new(),
             scrollback: 10_000,
             allow_osc52: true,
+            cursor_style: "block".to_string(),
+            cursor_blink: true,
+            cursor_blink_interval_ms: 530,
         }
     }
 }
@@ -300,6 +310,15 @@ impl Config {
         self.window.padding_y = self.window.padding_y.min(128);
         self.font.size = self.font.size.clamp(8.0, 72.0);
         self.terminal.scrollback = self.terminal.scrollback.min(200_000);
+        self.terminal.cursor_style = CursorShape::from_config_str(&self.terminal.cursor_style)
+            .as_config_str()
+            .to_string();
+        self.terminal.cursor_blink_interval_ms =
+            self.terminal.cursor_blink_interval_ms.clamp(150, 2000);
+    }
+
+    pub fn cursor_shape(&self) -> CursorShape {
+        CursorShape::from_config_str(&self.terminal.cursor_style)
     }
 
     pub fn renderer_preference(&self) -> RendererPreference {
@@ -387,5 +406,28 @@ mod tests {
         assert_eq!(parse_hex_rgb("#FF8800"), Some(Rgb::new(255, 136, 0)));
         assert_eq!(parse_hex_rgb("1a2b3c"), Some(Rgb::new(0x1a, 0x2b, 0x3c)));
         assert_eq!(parse_hex_rgb("#FFF"), None);
+    }
+
+    #[test]
+    fn parses_cursor_options_and_defaults() {
+        let mut cfg: Config = toml::from_str(
+            r#"
+            [terminal]
+            cursor_style = "beam"
+            cursor_blink = false
+            cursor_blink_interval_ms = 50
+            "#,
+        )
+        .expect("valid cursor config");
+        cfg.sanitize();
+        assert_eq!(cfg.cursor_shape(), CursorShape::Bar);
+        assert_eq!(cfg.terminal.cursor_style, "bar");
+        assert!(!cfg.terminal.cursor_blink);
+        assert_eq!(cfg.terminal.cursor_blink_interval_ms, 150);
+
+        let default_cfg = Config::default();
+        assert_eq!(default_cfg.cursor_shape(), CursorShape::Block);
+        assert!(default_cfg.terminal.cursor_blink);
+        assert_eq!(default_cfg.terminal.cursor_blink_interval_ms, 530);
     }
 }

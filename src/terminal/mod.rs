@@ -1,24 +1,26 @@
 pub mod cell;
+pub mod grid;
 pub mod palette;
+mod parser;
 pub mod selection;
 
 use std::collections::VecDeque;
 
-use unicode_width::UnicodeWidthChar;
-use vte::{Params, Parser, Perform};
+use vte::Parser;
 
-use self::cell::{Cell, CellFlags, Color, Rgb};
+use self::cell::{CellFlags, Color, CursorShape};
+use self::grid::Row;
 use self::palette::Palette;
 use self::selection::{is_word_char, AbsPoint, Selection, SelectionMode};
 
 const DEFAULT_MAX_SCROLLBACK: usize = 10_000;
-const MAX_COMMAND_BLOCKS: usize = 500;
+pub(super) const MAX_COMMAND_BLOCKS: usize = 500;
 const MAX_STORED_LINKS: usize = 4_096;
-const MAX_KITTY_STACK: usize = 16;
+pub(super) const MAX_KITTY_STACK: usize = 16;
 const MAX_PENDING_RESPONSES: usize = 64;
 const MAX_PENDING_NOTIFICATIONS: usize = 8;
 /// Maximum OSC 52 base64 input size (~1 MB decoded) to prevent memory/clipboard abuse.
-const MAX_OSC52_BASE64_BYTES: usize = 1_400_000;
+pub(super) const MAX_OSC52_BASE64_BYTES: usize = 1_400_000;
 
 /// Single case-insensitive search match in absolute scrollback + grid coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,25 +63,36 @@ pub struct Cursor {
     pub row: usize,
     pub visible: bool,
     pub pending_wrap: bool,
+    pub shape: CursorShape,
+    pub blink: bool,
 }
 
-impl Default for Cursor {
-    fn default() -> Self {
+impl Cursor {
+    pub const fn with_style(shape: CursorShape, blink: bool) -> Self {
         Self {
             col: 0,
             row: 0,
             visible: true,
             pending_wrap: false,
+            shape,
+            blink,
         }
     }
 }
 
+impl Default for Cursor {
+    fn default() -> Self {
+        Self::with_style(CursorShape::Block, true)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
-struct SavedState {
-    cursor: Cursor,
-    fg: Color,
-    bg: Color,
-    flags: CellFlags,
+pub(super) struct SavedState {
+    pub cursor: Cursor,
+    pub fg: Color,
+    pub bg: Color,
+    pub underline_color: Option<Color>,
+    pub flags: CellFlags,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -128,25 +141,28 @@ impl Default for TerminalModes {
 /// Core terminal emulator state machine: grid, scrollback, alternate screen,
 /// cursor, selection, mouse tracking, and VT/ANSI semantics.
 pub struct Terminal {
-    cols: usize,
-    rows: usize,
-    grid: Vec<Vec<Cell>>,
-    scrollback: VecDeque<Vec<Cell>>,
-    max_scrollback: usize,
-    scroll_offset: usize,
+    pub(super) cols: usize,
+    pub(super) rows: usize,
+    pub(super) grid: Vec<Row>,
+    pub(super) scrollback: VecDeque<Row>,
+    pub(super) max_scrollback: usize,
+    pub(super) scroll_offset: usize,
 
     // Alternate screen storage
-    alt_grid: Vec<Vec<Cell>>,
-    primary_saved_cursor: Cursor,
+    pub(super) alt_grid: Vec<Row>,
+    pub(super) primary_saved_cursor: Cursor,
 
     // Active state
-    cursor: Cursor,
-    saved_state: Option<SavedState>,
-    scroll_top: usize,
-    scroll_bottom: usize,
-    fg: Color,
-    bg: Color,
-    flags: CellFlags,
+    pub(super) cursor: Cursor,
+    pub(super) default_cursor_shape: CursorShape,
+    pub(super) default_cursor_blink: bool,
+    pub(super) saved_state: Option<SavedState>,
+    pub(super) scroll_top: usize,
+    pub(super) scroll_bottom: usize,
+    pub(super) fg: Color,
+    pub(super) bg: Color,
+    pub(super) underline_color: Option<Color>,
+    pub(super) flags: CellFlags,
 
     pub modes: TerminalModes,
     pub palette: Palette,
@@ -157,17 +173,17 @@ pub struct Terminal {
     pub dirty: bool,
 
     // Hyperlinks (OSC 8), semantic command blocks (OSC 133), Kitty keyboard stack, notifications
-    links: Vec<String>,
-    active_link_id: u32,
-    command_blocks: VecDeque<CommandBlock>,
-    kitty_stack_primary: Vec<u8>,
-    kitty_stack_alt: Vec<u8>,
-    notifications: Vec<TerminalNotification>,
+    pub(super) links: Vec<String>,
+    pub(super) active_link_id: u32,
+    pub(super) command_blocks: VecDeque<CommandBlock>,
+    pub(super) kitty_stack_primary: Vec<u8>,
+    pub(super) kitty_stack_alt: Vec<u8>,
+    pub(super) notifications: Vec<TerminalNotification>,
 
     // Responses to send back to the PTY (e.g. DSR cursor position reports, Kitty queries)
-    responses: Vec<Vec<u8>>,
+    pub(super) responses: Vec<Vec<u8>>,
     // Clipboard writes requested by terminal apps via OSC 52
-    clipboard_writes: Vec<String>,
+    pub(super) clipboard_writes: Vec<String>,
     parser: Parser,
 }
 
@@ -185,6 +201,7 @@ impl Terminal {
     ) -> Self {
         let cols = cols.max(1);
         let rows = rows.max(1);
+        let default_cursor = Cursor::default();
         Self {
             cols,
             rows,
@@ -193,13 +210,16 @@ impl Terminal {
             max_scrollback,
             scroll_offset: 0,
             alt_grid: Self::make_grid(cols, rows),
-            primary_saved_cursor: Cursor::default(),
-            cursor: Cursor::default(),
+            primary_saved_cursor: default_cursor,
+            cursor: default_cursor,
+            default_cursor_shape: default_cursor.shape,
+            default_cursor_blink: default_cursor.blink,
             saved_state: None,
             scroll_top: 0,
             scroll_bottom: rows - 1,
             fg: Color::DefaultFg,
             bg: Color::DefaultBg,
+            underline_color: None,
             flags: CellFlags::EMPTY,
             modes: TerminalModes::default(),
             palette,
@@ -220,8 +240,13 @@ impl Terminal {
         }
     }
 
-    fn make_grid(cols: usize, rows: usize) -> Vec<Vec<Cell>> {
-        vec![vec![Cell::default(); cols]; rows]
+    /// Updates the configured default cursor style/blink and applies it to the active cursor.
+    pub fn set_default_cursor(&mut self, shape: CursorShape, blink: bool) {
+        self.default_cursor_shape = shape;
+        self.default_cursor_blink = blink;
+        self.cursor.shape = shape;
+        self.cursor.blink = blink;
+        self.dirty = true;
     }
 
     /// Feeds raw bytes from the PTY through the VTE parser and mutates terminal state.
@@ -259,7 +284,7 @@ impl Terminal {
         let abs = self.viewport_to_abs(vrow, col);
         let row_cells = self.abs_row_slice(abs.row)?;
         let line: String = row_cells.iter().map(|c| c.ch).collect();
-        find_url_at_col(&line, col)
+        parser::find_url_at_col(&line, col)
     }
 
     /// Reads the current live viewport as plain text (trailing whitespace trimmed).
@@ -267,7 +292,7 @@ impl Terminal {
         let mut lines: Vec<String> = self
             .grid
             .iter()
-            .map(|row| Self::row_to_string(row))
+            .map(|row| Self::row_to_string(&row.cells))
             .collect();
         while lines.last().map(|s| s.is_empty()).unwrap_or(false) {
             lines.pop();
@@ -313,7 +338,7 @@ impl Terminal {
             .unwrap_or(block.command_row)
             .min(total_rows - 1);
 
-        let mut cmd_lines = Vec::new();
+        let mut command = String::new();
         for r in block.command_row..=cmd_end_row {
             if let Some(row_cells) = self.abs_row_slice(r) {
                 let slice = if r == block.command_row {
@@ -321,10 +346,21 @@ impl Terminal {
                 } else {
                     row_cells
                 };
-                cmd_lines.push(Self::row_to_string(slice));
+                if r > block.command_row && !self.abs_row_is_wrapped(r - 1) {
+                    command.push('\n');
+                }
+                if self.abs_row_is_wrapped(r) && r < cmd_end_row {
+                    for cell in slice {
+                        if !cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+                            command.push(cell.ch);
+                        }
+                    }
+                } else {
+                    command.push_str(&Self::row_to_string(slice));
+                }
             }
         }
-        let command = cmd_lines.join("\n").trim().to_string();
+        let command = command.trim().to_string();
 
         let mut out_lines = Vec::new();
         if let Some(out_start) = block.output_start_row {
@@ -334,10 +370,23 @@ impl Terminal {
                 .unwrap_or_else(|| total_rows - 1)
                 .min(total_rows - 1);
             if out_start <= out_end {
+                let mut current = String::new();
                 for r in out_start..=out_end {
                     if let Some(row_cells) = self.abs_row_slice(r) {
-                        out_lines.push(Self::row_to_string(row_cells));
+                        if self.abs_row_is_wrapped(r) && r < out_end {
+                            for cell in row_cells {
+                                if !cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+                                    current.push(cell.ch);
+                                }
+                            }
+                        } else {
+                            current.push_str(&Self::row_to_string(row_cells));
+                            out_lines.push(std::mem::take(&mut current));
+                        }
                     }
+                }
+                if !current.is_empty() {
+                    out_lines.push(current);
                 }
             }
         }
@@ -353,22 +402,11 @@ impl Terminal {
         })
     }
 
-    fn row_to_string(row: &[Cell]) -> String {
-        let mut s = String::with_capacity(row.len());
-        for cell in row {
-            if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
-                continue;
-            }
-            s.push(cell.ch);
-        }
-        s.trim_end().to_string()
-    }
-
-    fn current_abs_row(&self) -> usize {
+    pub(super) fn current_abs_row(&self) -> usize {
         self.scrollback_len() + self.cursor.row
     }
 
-    fn active_kitty_stack_mut(&mut self) -> &mut Vec<u8> {
+    pub(super) fn active_kitty_stack_mut(&mut self) -> &mut Vec<u8> {
         if self.modes.alternate_screen {
             &mut self.kitty_stack_alt
         } else {
@@ -376,7 +414,7 @@ impl Terminal {
         }
     }
 
-    fn sync_kitty_flags(&mut self) {
+    pub(super) fn sync_kitty_flags(&mut self) {
         let top = if self.modes.alternate_screen {
             self.kitty_stack_alt.last().copied().unwrap_or(0)
         } else {
@@ -385,13 +423,13 @@ impl Terminal {
         self.modes.kitty_keyboard_flags = top;
     }
 
-    fn push_response(&mut self, bytes: Vec<u8>) {
+    pub(super) fn push_response(&mut self, bytes: Vec<u8>) {
         if self.responses.len() < MAX_PENDING_RESPONSES {
             self.responses.push(bytes);
         }
     }
 
-    fn push_notification(&mut self, title: String, body: String) {
+    pub(super) fn push_notification(&mut self, title: String, body: String) {
         if self.notifications.len() >= MAX_PENDING_NOTIFICATIONS {
             return;
         }
@@ -404,11 +442,12 @@ impl Terminal {
         let t = clean(&title, 120);
         let b = clean(&body, 512);
         if !b.is_empty() {
-            self.notifications.push(TerminalNotification { title: t, body: b });
+            self.notifications
+                .push(TerminalNotification { title: t, body: b });
         }
     }
 
-    fn register_hyperlink(&mut self, uri: &str) -> u32 {
+    pub(super) fn register_hyperlink(&mut self, uri: &str) -> u32 {
         // Reject control chars/whitespace and disallow `file://` to prevent deceptive local file launch
         if uri.len() > 2048 || uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return 0;
@@ -462,7 +501,9 @@ impl Terminal {
         }
         let max_offset = self.scrollback.len();
         let next = if delta >= 0 {
-            self.scroll_offset.saturating_add(delta as usize).min(max_offset)
+            self.scroll_offset
+                .saturating_add(delta as usize)
+                .min(max_offset)
         } else {
             self.scroll_offset.saturating_sub((-delta) as usize)
         };
@@ -558,15 +599,6 @@ impl Terminal {
         AbsPoint::new(abs_row, col.min(self.cols - 1))
     }
 
-    fn abs_row_slice(&self, abs_row: usize) -> Option<&[Cell]> {
-        let sb_len = self.scrollback_len();
-        if abs_row < sb_len {
-            self.scrollback.get(abs_row).map(|v| v.as_slice())
-        } else {
-            self.grid.get(abs_row - sb_len).map(|v| v.as_slice())
-        }
-    }
-
     /// Starts a text selection at visible viewport coordinate `(vrow, col)`.
     pub fn start_selection(&mut self, vrow: usize, col: usize, mode: SelectionMode) {
         let pt = self.viewport_to_abs(vrow, col);
@@ -642,21 +674,24 @@ impl Terminal {
         sel.contains(self.viewport_to_abs(vrow, col))
     }
 
-    /// Extracts the currently selected text as a clean UTF-8 string.
+    /// Extracts the currently selected text as a clean UTF-8 string, joining soft-wrapped rows without artificial newlines.
     pub fn selected_text(&self) -> Option<String> {
         let sel = self.selection?;
         if !sel.active {
             return None;
         }
         let (start, end) = sel.bounds();
-        let mut lines = Vec::new();
+        let mut result = String::new();
 
         for abs_row in start.row..=end.row {
-            let Some(row_cells) = self.abs_row_slice(abs_row) else {
+            let Some(row) = self.abs_row(abs_row) else {
                 continue;
             };
+            let row_cells = row.cells.as_slice();
+            if abs_row > start.row && !self.abs_row_is_wrapped(abs_row - 1) {
+                result.push('\n');
+            }
             if row_cells.is_empty() {
-                lines.push(String::new());
                 continue;
             }
             let c_start = if abs_row == start.row {
@@ -677,10 +712,13 @@ impl Terminal {
                 }
                 line.push(cell.ch);
             }
-            lines.push(line.trim_end().to_string());
+            if row.wrapped && abs_row < end.row && c_end + 1 == row_cells.len() {
+                result.push_str(&line);
+            } else {
+                result.push_str(line.trim_end());
+            }
         }
 
-        let result = lines.join("\n");
         if result.is_empty() {
             None
         } else {
@@ -710,955 +748,11 @@ impl Terminal {
         }
         (start, end)
     }
-
-    /// Returns the cell visible at `(row, col)` accounting for current scrollback offset.
-    pub fn visible_cell(&self, row: usize, col: usize) -> Cell {
-        if row >= self.rows || col >= self.cols {
-            return Cell::default();
-        }
-        if self.modes.alternate_screen || self.scroll_offset == 0 {
-            return self.grid[row][col];
-        }
-
-        let sb_len = self.scrollback.len();
-        let offset = self.scroll_offset.min(sb_len);
-        if row < offset {
-            let sb_idx = sb_len - offset + row;
-            self.scrollback
-                .get(sb_idx)
-                .and_then(|line| line.get(col))
-                .copied()
-                .unwrap_or_default()
-        } else {
-            let grid_row = row - offset;
-            self.grid
-                .get(grid_row)
-                .and_then(|line| line.get(col))
-                .copied()
-                .unwrap_or_default()
-        }
-    }
-
-    /// Resizes both primary and alternate grids, preserving existing rows and clamping cursor.
-    pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
-        let new_cols = new_cols.max(1);
-        let new_rows = new_rows.max(1);
-        if new_cols == self.cols && new_rows == self.rows {
-            return;
-        }
-
-        Self::resize_grid(&mut self.grid, new_cols, new_rows);
-        Self::resize_grid(&mut self.alt_grid, new_cols, new_rows);
-
-        self.cols = new_cols;
-        self.rows = new_rows;
-        self.scroll_top = 0;
-        self.scroll_bottom = new_rows - 1;
-        self.cursor.col = self.cursor.col.min(new_cols - 1);
-        self.cursor.row = self.cursor.row.min(new_rows - 1);
-        self.cursor.pending_wrap = false;
-        self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
-        self.selection = None;
-        self.dirty = true;
-    }
-
-    fn resize_grid(grid: &mut Vec<Vec<Cell>>, new_cols: usize, new_rows: usize) {
-        for row in grid.iter_mut() {
-            row.resize(new_cols, Cell::default());
-        }
-        if grid.len() < new_rows {
-            grid.resize(new_rows, vec![Cell::default(); new_cols]);
-        } else if grid.len() > new_rows {
-            grid.truncate(new_rows);
-        }
-    }
-
-    fn blank_cell(&self) -> Cell {
-        Cell::blank_with_bg(self.bg)
-    }
-
-    fn scroll_up_region(&mut self, top: usize, bottom: usize, count: usize) {
-        if top > bottom || bottom >= self.rows || count == 0 {
-            return;
-        }
-        let region_height = bottom - top + 1;
-        let count = count.min(region_height);
-        let blank = self.blank_cell();
-
-        let save_to_scrollback = !self.modes.alternate_screen && top == 0 && bottom == self.rows - 1;
-
-        for _ in 0..count {
-            let removed = self.grid.remove(top);
-            if save_to_scrollback && self.max_scrollback > 0 {
-                if self.scrollback.len() >= self.max_scrollback {
-                    self.scrollback.pop_front();
-                    // Shift selection up when oldest scrollback row is evicted
-                    if let Some(ref mut sel) = self.selection {
-                        if sel.anchor.row == 0 || sel.head.row == 0 {
-                            self.selection = None;
-                        } else {
-                            sel.anchor.row -= 1;
-                            sel.head.row -= 1;
-                        }
-                    }
-                    // Shift semantic command blocks up when oldest scrollback row is evicted
-                    for block in &mut self.command_blocks {
-                        block.prompt_row = block.prompt_row.saturating_sub(1);
-                        block.command_row = block.command_row.saturating_sub(1);
-                        if let Some(ref mut r) = block.output_start_row {
-                            *r = r.saturating_sub(1);
-                        }
-                        if let Some(ref mut r) = block.end_row {
-                            *r = r.saturating_sub(1);
-                        }
-                    }
-                }
-                self.scrollback.push_back(removed);
-                if self.scroll_offset > 0 && self.scroll_offset < self.scrollback.len() {
-                    self.scroll_offset += 1;
-                }
-            }
-            self.grid.insert(bottom, vec![blank; self.cols]);
-        }
-    }
-
-    fn scroll_down_region(&mut self, top: usize, bottom: usize, count: usize) {
-        if top > bottom || bottom >= self.rows || count == 0 {
-            return;
-        }
-        let region_height = bottom - top + 1;
-        let count = count.min(region_height);
-        let blank = self.blank_cell();
-
-        for _ in 0..count {
-            self.grid.remove(bottom);
-            self.grid.insert(top, vec![blank; self.cols]);
-        }
-    }
-
-    fn line_feed(&mut self) {
-        self.cursor.pending_wrap = false;
-        if self.cursor.row == self.scroll_bottom {
-            self.scroll_up_region(self.scroll_top, self.scroll_bottom, 1);
-        } else if self.cursor.row + 1 < self.rows {
-            self.cursor.row += 1;
-        }
-    }
-
-    fn reverse_index(&mut self) {
-        self.cursor.pending_wrap = false;
-        if self.cursor.row == self.scroll_top {
-            self.scroll_down_region(self.scroll_top, self.scroll_bottom, 1);
-        } else if self.cursor.row > 0 {
-            self.cursor.row -= 1;
-        }
-    }
-
-    fn enter_alt_screen(&mut self, clear: bool) {
-        self.selection = None;
-        if !self.modes.alternate_screen {
-            self.primary_saved_cursor = self.cursor;
-            std::mem::swap(&mut self.grid, &mut self.alt_grid);
-            self.modes.alternate_screen = true;
-            self.scroll_offset = 0;
-        }
-        if clear {
-            for row in &mut self.grid {
-                row.fill(Cell::default());
-            }
-            self.cursor.col = 0;
-            self.cursor.row = 0;
-            self.cursor.pending_wrap = false;
-        }
-        self.scroll_top = 0;
-        self.scroll_bottom = self.rows - 1;
-        self.sync_kitty_flags();
-    }
-
-    fn exit_alt_screen(&mut self) {
-        self.selection = None;
-        if self.modes.alternate_screen {
-            std::mem::swap(&mut self.grid, &mut self.alt_grid);
-            self.modes.alternate_screen = false;
-            self.cursor = self.primary_saved_cursor;
-            self.cursor.col = self.cursor.col.min(self.cols - 1);
-            self.cursor.row = self.cursor.row.min(self.rows - 1);
-            self.scroll_top = 0;
-            self.scroll_bottom = self.rows - 1;
-            self.sync_kitty_flags();
-        }
-    }
-
-    fn reset_full(&mut self) {
-        if self.modes.alternate_screen {
-            self.exit_alt_screen();
-        }
-        for row in &mut self.grid {
-            row.fill(Cell::default());
-        }
-        self.cursor = Cursor::default();
-        self.saved_state = None;
-        self.fg = Color::DefaultFg;
-        self.bg = Color::DefaultBg;
-        self.flags = CellFlags::EMPTY;
-        self.modes = TerminalModes::default();
-        self.selection = None;
-        self.scroll_top = 0;
-        self.scroll_bottom = self.rows - 1;
-        self.scroll_offset = 0;
-    }
-
-    fn apply_sgr(&mut self, params: &Params) {
-        if params.is_empty() {
-            self.reset_sgr();
-            return;
-        }
-
-        let mut iter = params.iter();
-        while let Some(param) = iter.next() {
-            let code = param.first().copied().unwrap_or(0);
-            match code {
-                0 => self.reset_sgr(),
-                1 => self.flags.insert(CellFlags::BOLD),
-                2 => self.flags.insert(CellFlags::DIM),
-                3 => self.flags.insert(CellFlags::ITALIC),
-                4 => self.flags.insert(CellFlags::UNDERLINE),
-                7 => self.flags.insert(CellFlags::INVERSE),
-                8 => self.flags.insert(CellFlags::HIDDEN),
-                9 => self.flags.insert(CellFlags::STRIKETHROUGH),
-                22 => {
-                    self.flags.remove(CellFlags::BOLD);
-                    self.flags.remove(CellFlags::DIM);
-                }
-                23 => self.flags.remove(CellFlags::ITALIC),
-                24 => self.flags.remove(CellFlags::UNDERLINE),
-                27 => self.flags.remove(CellFlags::INVERSE),
-                28 => self.flags.remove(CellFlags::HIDDEN),
-                29 => self.flags.remove(CellFlags::STRIKETHROUGH),
-                30..=37 => self.fg = Color::Indexed((code - 30) as u8),
-                38 => {
-                    if let Some(c) = Self::parse_extended_color(param, &mut iter) {
-                        self.fg = c;
-                    }
-                }
-                39 => self.fg = Color::DefaultFg,
-                40..=47 => self.bg = Color::Indexed((code - 40) as u8),
-                48 => {
-                    if let Some(c) = Self::parse_extended_color(param, &mut iter) {
-                        self.bg = c;
-                    }
-                }
-                49 => self.bg = Color::DefaultBg,
-                90..=97 => self.fg = Color::Indexed((code - 90 + 8) as u8),
-                100..=107 => self.bg = Color::Indexed((code - 100 + 8) as u8),
-                _ => {}
-            }
-        }
-    }
-
-    fn parse_extended_color<'a>(
-        param: &[u16],
-        iter: &mut impl Iterator<Item = &'a [u16]>,
-    ) -> Option<Color> {
-        if param.len() > 1 {
-            match param[1] {
-                5 if param.len() >= 3 => return Some(Color::Indexed(param[2] as u8)),
-                2 if param.len() >= 6 => {
-                    return Some(Color::Rgb(Rgb::new(
-                        param[3] as u8,
-                        param[4] as u8,
-                        param[5] as u8,
-                    )));
-                }
-                2 if param.len() >= 5 => {
-                    return Some(Color::Rgb(Rgb::new(
-                        param[2] as u8,
-                        param[3] as u8,
-                        param[4] as u8,
-                    )));
-                }
-                _ => return None,
-            }
-        }
-
-        let mode = iter.next()?.first().copied().unwrap_or(0);
-        match mode {
-            5 => {
-                let idx = iter.next()?.first().copied().unwrap_or(0) as u8;
-                Some(Color::Indexed(idx))
-            }
-            2 => {
-                let r = iter.next()?.first().copied().unwrap_or(0) as u8;
-                let g = iter.next()?.first().copied().unwrap_or(0) as u8;
-                let b = iter.next()?.first().copied().unwrap_or(0) as u8;
-                Some(Color::Rgb(Rgb::new(r, g, b)))
-            }
-            _ => None,
-        }
-    }
-
-    fn reset_sgr(&mut self) {
-        self.fg = Color::DefaultFg;
-        self.bg = Color::DefaultBg;
-        self.flags = CellFlags::EMPTY;
-    }
-
-    fn param_or(params: &Params, idx: usize, default: usize) -> usize {
-        params
-            .iter()
-            .nth(idx)
-            .and_then(|p| p.first().copied())
-            .map(|v| if v == 0 { default } else { v as usize })
-            .unwrap_or(default)
-    }
-
-    fn param_raw(params: &Params, idx: usize, default: usize) -> usize {
-        params
-            .iter()
-            .nth(idx)
-            .and_then(|p| p.first().copied())
-            .map(|v| v as usize)
-            .unwrap_or(default)
-    }
-}
-
-impl Perform for Terminal {
-    fn print(&mut self, c: char) {
-        let width = UnicodeWidthChar::width(c).unwrap_or(1);
-        if width == 0 {
-            return;
-        }
-
-        if self.cursor.pending_wrap {
-            if self.modes.auto_wrap {
-                self.cursor.col = 0;
-                self.line_feed();
-            }
-            self.cursor.pending_wrap = false;
-        }
-
-        if width == 2 && self.cursor.col + 1 >= self.cols {
-            if self.modes.auto_wrap {
-                self.grid[self.cursor.row][self.cursor.col] = self.blank_cell();
-                self.cursor.col = 0;
-                self.line_feed();
-            } else {
-                return;
-            }
-        }
-
-        let mut flags = self.flags;
-        if width == 2 {
-            flags.insert(CellFlags::WIDE_CHAR);
-        }
-
-        self.grid[self.cursor.row][self.cursor.col] = Cell {
-            ch: c,
-            fg: self.fg,
-            bg: self.bg,
-            flags,
-            link_id: self.active_link_id,
-        };
-
-        if width == 2 && self.cursor.col + 1 < self.cols {
-            let mut spacer_flags = self.flags;
-            spacer_flags.insert(CellFlags::WIDE_CHAR_SPACER);
-            self.grid[self.cursor.row][self.cursor.col + 1] = Cell {
-                ch: ' ',
-                fg: self.fg,
-                bg: self.bg,
-                flags: spacer_flags,
-                link_id: self.active_link_id,
-            };
-        }
-
-        if self.cursor.col + width >= self.cols {
-            self.cursor.col = self.cols - 1;
-            self.cursor.pending_wrap = self.modes.auto_wrap;
-        } else {
-            self.cursor.col += width;
-        }
-    }
-
-    fn execute(&mut self, byte: u8) {
-        match byte {
-            0x07 => {}
-            0x08 => {
-                self.cursor.pending_wrap = false;
-                self.cursor.col = self.cursor.col.saturating_sub(1);
-            }
-            0x09 => {
-                self.cursor.pending_wrap = false;
-                let next_tab = ((self.cursor.col / 8) + 1) * 8;
-                self.cursor.col = next_tab.min(self.cols - 1);
-            }
-            0x0A..=0x0C => self.line_feed(),
-            0x0D => {
-                self.cursor.pending_wrap = false;
-                self.cursor.col = 0;
-            }
-            _ => {}
-        }
-    }
-
-    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
-        if !intermediates.is_empty() {
-            return;
-        }
-        match byte {
-            b'7' => {
-                self.saved_state = Some(SavedState {
-                    cursor: self.cursor,
-                    fg: self.fg,
-                    bg: self.bg,
-                    flags: self.flags,
-                });
-            }
-            b'8' => {
-                if let Some(saved) = self.saved_state {
-                    self.cursor = saved.cursor;
-                    self.cursor.col = self.cursor.col.min(self.cols - 1);
-                    self.cursor.row = self.cursor.row.min(self.rows - 1);
-                    self.fg = saved.fg;
-                    self.bg = saved.bg;
-                    self.flags = saved.flags;
-                }
-            }
-            b'D' => self.line_feed(),
-            b'E' => {
-                self.cursor.col = 0;
-                self.line_feed();
-            }
-            b'M' => self.reverse_index(),
-            b'c' => self.reset_full(),
-            _ => {}
-        }
-    }
-
-    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
-        if ignore {
-            return;
-        }
-
-        let is_private = intermediates.contains(&b'?');
-
-        // Kitty Keyboard Protocol sequences: CSI ? u, CSI > flags u, CSI < n u, CSI = flags ; mode u
-        if action == 'u' {
-            if is_private {
-                let resp = format!("\x1b[?{}u", self.modes.kitty_keyboard_flags);
-                self.push_response(resp.into_bytes());
-                return;
-            }
-            if intermediates.contains(&b'>') {
-                let flags = Self::param_raw(params, 0, 0) as u8;
-                let stack = self.active_kitty_stack_mut();
-                if stack.len() >= MAX_KITTY_STACK {
-                    stack.remove(0);
-                }
-                stack.push(flags);
-                self.sync_kitty_flags();
-                return;
-            }
-            if intermediates.contains(&b'<') {
-                let count = Self::param_or(params, 0, 1);
-                let stack = self.active_kitty_stack_mut();
-                for _ in 0..count {
-                    stack.pop();
-                }
-                self.sync_kitty_flags();
-                return;
-            }
-            if intermediates.contains(&b'=') {
-                let flags = Self::param_raw(params, 0, 0) as u8;
-                let mode = Self::param_or(params, 1, 1);
-                let stack = self.active_kitty_stack_mut();
-                let current = stack.last().copied().unwrap_or(0);
-                let next = match mode {
-                    2 => current | flags,
-                    3 => current & !flags,
-                    _ => flags,
-                };
-                if let Some(last) = stack.last_mut() {
-                    *last = next;
-                } else {
-                    stack.push(next);
-                }
-                self.sync_kitty_flags();
-                return;
-            }
-        }
-
-        if is_private {
-            if matches!(action, 'h' | 'l') {
-                let enable = action == 'h';
-                for param in params.iter() {
-                    let mode = param.first().copied().unwrap_or(0);
-                    match mode {
-                        1 => self.modes.application_cursor_keys = enable,
-                        7 => self.modes.auto_wrap = enable,
-                        9 => {
-                            self.modes.mouse_mode = if enable {
-                                MouseMode::X10
-                            } else {
-                                MouseMode::None
-                            };
-                        }
-                        25 => self.cursor.visible = enable,
-                        47 | 1047 => {
-                            if enable {
-                                self.enter_alt_screen(false);
-                            } else {
-                                self.exit_alt_screen();
-                            }
-                        }
-                        1000 => {
-                            self.modes.mouse_mode = if enable {
-                                MouseMode::Normal
-                            } else {
-                                MouseMode::None
-                            };
-                        }
-                        1002 => {
-                            self.modes.mouse_mode = if enable {
-                                MouseMode::ButtonEvent
-                            } else {
-                                MouseMode::None
-                            };
-                        }
-                        1003 => {
-                            self.modes.mouse_mode = if enable {
-                                MouseMode::AnyEvent
-                            } else {
-                                MouseMode::None
-                            };
-                        }
-                        1006 => self.modes.sgr_mouse = enable,
-                        1049 => {
-                            if enable {
-                                self.enter_alt_screen(true);
-                            } else {
-                                self.exit_alt_screen();
-                            }
-                        }
-                        2004 => self.modes.bracketed_paste = enable,
-                        2026 => self.modes.synchronized_output = enable,
-                        _ => {}
-                    }
-                }
-            }
-            return;
-        }
-
-        match action {
-            'A' => {
-                let n = Self::param_or(params, 0, 1);
-                self.cursor.pending_wrap = false;
-                self.cursor.row = self.cursor.row.saturating_sub(n);
-            }
-            'B' | 'e' => {
-                let n = Self::param_or(params, 0, 1);
-                self.cursor.pending_wrap = false;
-                self.cursor.row = (self.cursor.row + n).min(self.rows - 1);
-            }
-            'C' | 'a' => {
-                let n = Self::param_or(params, 0, 1);
-                self.cursor.pending_wrap = false;
-                self.cursor.col = (self.cursor.col + n).min(self.cols - 1);
-            }
-            'D' => {
-                let n = Self::param_or(params, 0, 1);
-                self.cursor.pending_wrap = false;
-                self.cursor.col = self.cursor.col.saturating_sub(n);
-            }
-            'E' => {
-                let n = Self::param_or(params, 0, 1);
-                self.cursor.pending_wrap = false;
-                self.cursor.row = (self.cursor.row + n).min(self.rows - 1);
-                self.cursor.col = 0;
-            }
-            'F' => {
-                let n = Self::param_or(params, 0, 1);
-                self.cursor.pending_wrap = false;
-                self.cursor.row = self.cursor.row.saturating_sub(n);
-                self.cursor.col = 0;
-            }
-            'G' | '`' => {
-                let col = Self::param_or(params, 0, 1).saturating_sub(1);
-                self.cursor.pending_wrap = false;
-                self.cursor.col = col.min(self.cols - 1);
-            }
-            'd' => {
-                let row = Self::param_or(params, 0, 1).saturating_sub(1);
-                self.cursor.pending_wrap = false;
-                self.cursor.row = row.min(self.rows - 1);
-            }
-            'H' | 'f' => {
-                let row = Self::param_or(params, 0, 1).saturating_sub(1);
-                let col = Self::param_or(params, 1, 1).saturating_sub(1);
-                self.cursor.pending_wrap = false;
-                self.cursor.row = row.min(self.rows - 1);
-                self.cursor.col = col.min(self.cols - 1);
-            }
-            'J' => {
-                let mode = Self::param_raw(params, 0, 0);
-                let blank = self.blank_cell();
-                match mode {
-                    0 => {
-                        for col in self.cursor.col..self.cols {
-                            self.grid[self.cursor.row][col] = blank;
-                        }
-                        for row in (self.cursor.row + 1)..self.rows {
-                            self.grid[row].fill(blank);
-                        }
-                    }
-                    1 => {
-                        for row in 0..self.cursor.row {
-                            self.grid[row].fill(blank);
-                        }
-                        for col in 0..=self.cursor.col {
-                            self.grid[self.cursor.row][col] = blank;
-                        }
-                    }
-                    2 => {
-                        for row in &mut self.grid {
-                            row.fill(blank);
-                        }
-                    }
-                    3 => {
-                        for row in &mut self.grid {
-                            row.fill(blank);
-                        }
-                        self.scrollback.clear();
-                        self.scroll_offset = 0;
-                        self.selection = None;
-                    }
-                    _ => {}
-                }
-            }
-            'K' => {
-                let mode = Self::param_raw(params, 0, 0);
-                let blank = self.blank_cell();
-                let row = self.cursor.row;
-                match mode {
-                    0 => {
-                        for col in self.cursor.col..self.cols {
-                            self.grid[row][col] = blank;
-                        }
-                    }
-                    1 => {
-                        for col in 0..=self.cursor.col {
-                            self.grid[row][col] = blank;
-                        }
-                    }
-                    2 => {
-                        self.grid[row].fill(blank);
-                    }
-                    _ => {}
-                }
-            }
-            'X' => {
-                let n = Self::param_or(params, 0, 1);
-                let blank = self.blank_cell();
-                let end = (self.cursor.col + n).min(self.cols);
-                for col in self.cursor.col..end {
-                    self.grid[self.cursor.row][col] = blank;
-                }
-            }
-            'L' => {
-                let n = Self::param_or(params, 0, 1);
-                if self.cursor.row >= self.scroll_top && self.cursor.row <= self.scroll_bottom {
-                    self.scroll_down_region(self.cursor.row, self.scroll_bottom, n);
-                }
-            }
-            'M' => {
-                let n = Self::param_or(params, 0, 1);
-                if self.cursor.row >= self.scroll_top && self.cursor.row <= self.scroll_bottom {
-                    self.scroll_up_region(self.cursor.row, self.scroll_bottom, n);
-                }
-            }
-            '@' => {
-                let n = Self::param_or(params, 0, 1).min(self.cols - self.cursor.col);
-                let blank = self.blank_cell();
-                let row = &mut self.grid[self.cursor.row];
-                for _ in 0..n {
-                    row.pop();
-                    row.insert(self.cursor.col, blank);
-                }
-            }
-            'P' => {
-                let n = Self::param_or(params, 0, 1).min(self.cols - self.cursor.col);
-                let blank = self.blank_cell();
-                let row = &mut self.grid[self.cursor.row];
-                for _ in 0..n {
-                    row.remove(self.cursor.col);
-                    row.push(blank);
-                }
-            }
-            'S' => {
-                let n = Self::param_or(params, 0, 1);
-                self.scroll_up_region(self.scroll_top, self.scroll_bottom, n);
-            }
-            'T' => {
-                let n = Self::param_or(params, 0, 1);
-                self.scroll_down_region(self.scroll_top, self.scroll_bottom, n);
-            }
-            'r' => {
-                let top = Self::param_or(params, 0, 1).saturating_sub(1);
-                let bottom = Self::param_or(params, 1, self.rows)
-                    .saturating_sub(1)
-                    .min(self.rows - 1);
-                if top < bottom {
-                    self.scroll_top = top;
-                    self.scroll_bottom = bottom;
-                    self.cursor.col = 0;
-                    self.cursor.row = 0;
-                    self.cursor.pending_wrap = false;
-                }
-            }
-            's' => {
-                self.saved_state = Some(SavedState {
-                    cursor: self.cursor,
-                    fg: self.fg,
-                    bg: self.bg,
-                    flags: self.flags,
-                });
-            }
-            'u' => {
-                if let Some(saved) = self.saved_state {
-                    self.cursor = saved.cursor;
-                    self.cursor.col = self.cursor.col.min(self.cols - 1);
-                    self.cursor.row = self.cursor.row.min(self.rows - 1);
-                }
-            }
-            'm' => self.apply_sgr(params),
-            'n' => {
-                let mode = Self::param_raw(params, 0, 0);
-                if mode == 6 {
-                    let resp = format!("\x1b[{};{}R", self.cursor.row + 1, self.cursor.col + 1);
-                    self.push_response(resp.into_bytes());
-                } else if mode == 5 {
-                    self.push_response(b"\x1b[0n".to_vec());
-                }
-            }
-            'c' if intermediates.is_empty() => {
-                self.push_response(b"\x1b[?62;c".to_vec());
-            }
-            _ => {}
-        }
-    }
-
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        if params.len() < 2 {
-            return;
-        }
-        match params[0] {
-            b"0" | b"2" => {
-                if let Ok(new_title) = std::str::from_utf8(params[1]) {
-                    self.title = new_title.to_string();
-                    self.title_dirty = true;
-                }
-            }
-            b"7" => {
-                // OSC 7 ; file://hostname/path — Current Working Directory tracking
-                if let Ok(uri) = std::str::from_utf8(params[1]) {
-                    if let Some(path) = parse_osc7_cwd(uri) {
-                        self.cwd = Some(path);
-                    }
-                }
-            }
-            b"8" => {
-                // OSC 8 ; params ; uri — Hyperlinks
-                let uri = params
-                    .get(2)
-                    .and_then(|u| std::str::from_utf8(u).ok())
-                    .unwrap_or("");
-                if uri.is_empty() {
-                    self.active_link_id = 0;
-                } else {
-                    self.active_link_id = self.register_hyperlink(uri);
-                }
-            }
-            b"9" => {
-                // OSC 9 ; message — Desktop notification (capped & sanitized)
-                if let Ok(body) = std::str::from_utf8(params[1]) {
-                    let title = self.title.clone();
-                    self.push_notification(title, body.to_string());
-                }
-            }
-            b"52" if params.len() >= 3 => {
-                // OSC 52 ; <selection> ; <base64-data> (size-limited; '?' query ignored for security)
-                if params[2] != b"?" && params[2].len() <= MAX_OSC52_BASE64_BYTES {
-                    if let Some(decoded) = decode_base64(params[2]) {
-                        if let Ok(text) = String::from_utf8(decoded) {
-                            if self.clipboard_writes.len() < 4 {
-                                self.clipboard_writes.push(text);
-                            }
-                        }
-                    }
-                }
-            }
-            b"133" => {
-                // OSC 133 ; A|B|C|D [; exit_code] — Semantic Shell Integration
-                let abs_row = self.current_abs_row();
-                let col = self.cursor.col;
-                match params[1] {
-                    b"A" => {
-                        if self.command_blocks.len() >= MAX_COMMAND_BLOCKS {
-                            self.command_blocks.pop_front();
-                        }
-                        self.command_blocks.push_back(CommandBlock {
-                            prompt_row: abs_row,
-                            command_row: abs_row,
-                            command_col: col,
-                            output_start_row: None,
-                            end_row: None,
-                            exit_code: None,
-                        });
-                    }
-                    b"B" => {
-                        if let Some(block) = self.command_blocks.back_mut() {
-                            block.command_row = abs_row;
-                            block.command_col = col;
-                        } else {
-                            self.command_blocks.push_back(CommandBlock {
-                                prompt_row: abs_row,
-                                command_row: abs_row,
-                                command_col: col,
-                                output_start_row: None,
-                                end_row: None,
-                                exit_code: None,
-                            });
-                        }
-                    }
-                    b"C" => {
-                        if let Some(block) = self.command_blocks.back_mut() {
-                            block.output_start_row = Some(abs_row + 1);
-                        }
-                    }
-                    b"D" => {
-                        let exit_code = params
-                            .get(2)
-                            .and_then(|p| std::str::from_utf8(p).ok())
-                            .and_then(|s| s.split(';').next())
-                            .and_then(|s| s.parse::<i32>().ok());
-                        if let Some(block) = self.command_blocks.back_mut() {
-                            block.end_row = Some(abs_row);
-                            block.exit_code = exit_code;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            b"777" if params.len() >= 4 && params[1] == b"notify" => {
-                if let (Ok(title), Ok(body)) = (
-                    std::str::from_utf8(params[2]),
-                    std::str::from_utf8(params[3]),
-                ) {
-                    self.push_notification(title.to_string(), body.to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Minimal, dependency-free standard Base64 decoder for OSC 52 clipboard payloads.
-fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
-    fn val(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-
-    let mut out = Vec::with_capacity((input.len() * 3) / 4);
-    let mut buf: u32 = 0;
-    let mut bits: u8 = 0;
-
-    for &b in input {
-        if b == b'=' || b.is_ascii_whitespace() {
-            continue;
-        }
-        let v = val(b)?;
-        buf = (buf << 6) | (v as u32);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
-        }
-    }
-    Some(out)
-}
-
-fn parse_osc7_cwd(uri: &str) -> Option<String> {
-    let rest = uri.strip_prefix("file://")?;
-    let slash = rest.find('/')?;
-    let raw_path = &rest[slash..];
-    Some(percent_decode(raw_path))
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(v) = u8::from_str_radix(hex, 16) {
-                    out.push(v);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn find_url_at_col(line: &str, col: usize) -> Option<String> {
-    for scheme in ["https://", "http://"] {
-        let mut search_from = 0;
-        while let Some(rel) = line[search_from..].find(scheme) {
-            let start_byte = search_from + rel;
-            let start_col = line[..start_byte].chars().count();
-            let rest = &line[start_byte..];
-            let mut end_byte = start_byte;
-            let mut end_col = start_col;
-            for ch in rest.chars() {
-                if ch.is_whitespace()
-                    || matches!(ch, '"' | '\'' | '<' | '>' | '[' | ']' | '{' | '}' | '(' | ')')
-                {
-                    break;
-                }
-                end_byte += ch.len_utf8();
-                end_col += 1;
-            }
-            // Strip common trailing punctuation like '.' or ',' or ';'
-            let mut candidate = &line[start_byte..end_byte];
-            while candidate.ends_with(['.', ',', ';', ':']) && candidate.len() > scheme.len() {
-                candidate = &candidate[..candidate.len() - 1];
-                end_col = end_col.saturating_sub(1);
-            }
-            if col >= start_col && col < end_col && candidate.len() > scheme.len() {
-                return Some(candidate.to_string());
-            }
-            search_from = end_byte.max(start_byte + scheme.len());
-            if search_from >= line.len() {
-                break;
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
 mod tests {
+    use super::cell::{Rgb, UnderlineStyle};
     use super::*;
 
     #[test]
@@ -1798,7 +892,9 @@ mod tests {
 
         // OSC 7 CWD + OSC 133 semantic command block
         term.process_bytes(b"\x1b]7;file://linux/home/fernando/Projects\x07");
-        term.process_bytes(b"\x1b]133;A\x07$ \x1b]133;B\x07cargo test\x1b]133;C\x07\r\nall passed\r\n\x1b]133;D;0\x07");
+        term.process_bytes(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07cargo test\x1b]133;C\x07\r\nall passed\r\n\x1b]133;D;0\x07",
+        );
         let snap = term.last_command_snapshot().expect("semantic block");
         assert_eq!(snap.command, "cargo test");
         assert_eq!(snap.output, "all passed");
@@ -1813,5 +909,168 @@ mod tests {
         );
         term.process_bytes(b"\x1b]8;;file:///etc/passwd\x07Bad\x1b]8;;\x07");
         assert_eq!(term.hyperlink_at(2, 5), None);
+    }
+
+    #[test]
+    fn reflow_wraps_and_unwraps_soft_wrapped_lines() {
+        let mut term = Terminal::new(10, 4);
+        term.process_bytes(b"abcdefghijklmno\r\nnext");
+        assert_eq!(term.read_screen_text(), "abcdefghij\nklmno\nnext");
+        assert_eq!(term.cursor().row, 2);
+        assert_eq!(term.cursor().col, 4);
+
+        // Widen to 20 cols -> soft-wrapped line merges back into 1 row, hard newline preserved
+        term.resize(20, 4);
+        assert_eq!(term.read_screen_text(), "abcdefghijklmno\nnext");
+        assert_eq!(term.cursor().row, 1);
+        assert_eq!(term.cursor().col, 4);
+
+        // Narrow to 5 cols -> wraps into 3 rows + "next" on row 3
+        term.resize(5, 4);
+        assert_eq!(term.read_screen_text(), "abcde\nfghij\nklmno\nnext");
+        assert_eq!(term.cursor().row, 3);
+        assert_eq!(term.cursor().col, 4);
+
+        // Shrink height to 2 rows -> top rows move into scrollback, cursor stays visible
+        term.resize(5, 2);
+        assert_eq!(term.scrollback_len(), 2);
+        assert_eq!(term.read_screen_text(), "klmno\nnext");
+        assert_eq!(term.cursor().row, 1);
+        assert_eq!(term.cursor().col, 4);
+
+        // Grow back to 20x5 -> pulls scrollback back into viewport and unwraps cleanly
+        term.resize(20, 5);
+        assert_eq!(term.scrollback_len(), 0);
+        assert_eq!(term.read_screen_text(), "abcdefghijklmno\nnext");
+        assert_eq!(term.cursor().row, 1);
+        assert_eq!(term.cursor().col, 4);
+    }
+
+    #[test]
+    fn reflow_preserves_wide_chars_and_osc133_blocks() {
+        let mut term = Terminal::new(6, 4);
+        term.process_bytes(b"a\xe4\xb8\xadbc"); // "a中bc" (width 1+2+1+1 = 5)
+        term.resize(2, 4);
+        // "a " (wrapped), "中" (wrapped), "bc"
+        assert_eq!(term.visible_cell(0, 0).ch, 'a');
+        assert_eq!(term.visible_cell(1, 0).ch, '中');
+        assert!(term.visible_cell(1, 0).flags.contains(CellFlags::WIDE_CHAR));
+        assert!(term
+            .visible_cell(1, 1)
+            .flags
+            .contains(CellFlags::WIDE_CHAR_SPACER));
+        assert_eq!(term.visible_cell(2, 0).ch, 'b');
+        assert_eq!(term.visible_cell(2, 1).ch, 'c');
+
+        term.resize(6, 4);
+        assert_eq!(term.read_screen_text(), "a中bc");
+
+        // Verify OSC 133 command block coordinates survive reflow
+        let mut osc_term = Terminal::new(10, 4);
+        osc_term.process_bytes(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07echo hello_world\x1b]133;C\x07\r\nhello_world\r\n\x1b]133;D;0\x07",
+        );
+        osc_term.resize(30, 5);
+        let snap = osc_term.last_command_snapshot().expect("block survives reflow");
+        assert_eq!(snap.command, "echo hello_world");
+        assert_eq!(snap.output, "hello_world");
+        assert_eq!(snap.exit_code, Some(0));
+    }
+
+    #[test]
+    fn reflow_does_not_alter_alternate_screen() {
+        let mut term = Terminal::new(10, 4);
+        term.process_bytes(b"abcdefghijklmno");
+        term.process_bytes(b"\x1b[?1049h1234567890");
+        assert!(term.modes.alternate_screen);
+
+        // Resize while inside alternate screen: alt screen truncates/pads without reflow,
+        // while primary screen underneath reflows cleanly.
+        term.resize(20, 4);
+        assert_eq!(term.read_screen_text(), "1234567890");
+
+        term.process_bytes(b"\x1b[?1049l");
+        assert!(!term.modes.alternate_screen);
+        assert_eq!(term.read_screen_text(), "abcdefghijklmno");
+    }
+
+    #[test]
+    fn selection_joins_soft_wrapped_lines() {
+        let mut term = Terminal::new(10, 3);
+        term.process_bytes(b"https://example.com/long");
+        term.start_selection(0, 0, SelectionMode::Char);
+        term.update_selection(2, 3);
+        assert_eq!(
+            term.selected_text().as_deref(),
+            Some("https://example.com/long")
+        );
+    }
+
+    #[test]
+    fn decscusr_and_decset12_cursor_styles() {
+        let mut term = Terminal::new(10, 3);
+        term.set_default_cursor(CursorShape::Bar, false);
+        assert_eq!(term.cursor().shape, CursorShape::Bar);
+        assert!(!term.cursor().blink);
+
+        term.process_bytes(b"\x1b[3 q");
+        assert_eq!(term.cursor().shape, CursorShape::Underline);
+        assert!(term.cursor().blink);
+
+        term.process_bytes(b"\x1b[2 q");
+        assert_eq!(term.cursor().shape, CursorShape::Block);
+        assert!(!term.cursor().blink);
+
+        term.process_bytes(b"\x1b[?12h");
+        assert!(term.cursor().blink);
+        term.process_bytes(b"\x1b[?12l");
+        assert!(!term.cursor().blink);
+
+        // DECSCUSR 0 restores configured default
+        term.process_bytes(b"\x1b[0 q");
+        assert_eq!(term.cursor().shape, CursorShape::Bar);
+        assert!(!term.cursor().blink);
+    }
+
+    #[test]
+    fn sgr_modern_underlines_and_colors() {
+        let mut term = Terminal::new(20, 2);
+        term.process_bytes(
+            b"\x1b[4:1m1\x1b[4:2m2\x1b[4:3;58:2::255:80:40m3\x1b[4:4;58;5;39m4\x1b[4:5;59m5\x1b[24mN\x1b[21mD\x1b[0mR",
+        );
+
+        assert_eq!(
+            term.visible_cell(0, 0).flags.underline_style(),
+            UnderlineStyle::Single
+        );
+        assert_eq!(term.visible_cell(0, 0).underline_color, None);
+
+        assert_eq!(
+            term.visible_cell(0, 1).flags.underline_style(),
+            UnderlineStyle::Double
+        );
+
+        let c3 = term.visible_cell(0, 2);
+        assert_eq!(c3.flags.underline_style(), UnderlineStyle::Curly);
+        assert_eq!(c3.underline_color, Some(Color::Rgb(Rgb::new(255, 80, 40))));
+
+        let c4 = term.visible_cell(0, 3);
+        assert_eq!(c4.flags.underline_style(), UnderlineStyle::Dotted);
+        assert_eq!(c4.underline_color, Some(Color::Indexed(39)));
+
+        let c5 = term.visible_cell(0, 4);
+        assert_eq!(c5.flags.underline_style(), UnderlineStyle::Dashed);
+        assert_eq!(c5.underline_color, None);
+
+        let cn = term.visible_cell(0, 5);
+        assert_eq!(cn.flags.underline_style(), UnderlineStyle::None);
+        assert!(!cn.flags.contains(CellFlags::UNDERLINE));
+
+        let cd = term.visible_cell(0, 6);
+        assert_eq!(cd.flags.underline_style(), UnderlineStyle::Double);
+
+        let cr = term.visible_cell(0, 7);
+        assert_eq!(cr.flags.underline_style(), UnderlineStyle::None);
+        assert_eq!(cr.underline_color, None);
     }
 }

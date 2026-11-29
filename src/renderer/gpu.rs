@@ -21,7 +21,7 @@ use crate::renderer::{
     match_highlight_at, mix_rgb, PaneRenderView, RenderFrame, Renderer, RendererOptions,
     SearchOverlay, TabBarItem, SEARCH_CURRENT_BG, SEARCH_CURRENT_FG, SEARCH_MATCH_BG,
 };
-use crate::terminal::cell::{CellFlags, Color, Rgb};
+use crate::terminal::cell::{CellFlags, Color, CursorShape, Rgb, UnderlineStyle};
 use crate::terminal::palette::Palette;
 
 const VERT_SHADER_330: &str = r#"#version 330 core
@@ -459,6 +459,25 @@ impl GpuRenderer {
         });
     }
 
+    fn upload_atlas_patch(&mut self, up: crate::renderer::atlas::PendingUpload) {
+        unsafe {
+            self.gl.active_texture(glow::TEXTURE0);
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas_tex));
+            self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            self.gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                up.x as i32,
+                up.y as i32,
+                up.width as i32,
+                up.height as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&up.rgba_pixels)),
+            );
+        }
+    }
+
     fn pack_and_upload_glyph(
         &mut self,
         ch: char,
@@ -470,22 +489,22 @@ impl GpuRenderer {
             self.clear_atlas_texture();
         }
         if let Some(up) = upload {
-            unsafe {
-                self.gl.active_texture(glow::TEXTURE0);
-                self.gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas_tex));
-                self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-                self.gl.tex_sub_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    up.x as i32,
-                    up.y as i32,
-                    up.width as i32,
-                    up.height as i32,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(&up.rgba_pixels)),
-                );
-            }
+            self.upload_atlas_patch(up);
+        }
+        entry
+    }
+
+    fn pack_and_upload_curly(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> crate::renderer::atlas::AtlasEntry {
+        let (entry, upload) = self.atlas.get_or_pack_curly(width, height);
+        if self.atlas.needs_full_clear {
+            self.clear_atlas_texture();
+        }
+        if let Some(up) = upload {
+            self.upload_atlas_patch(up);
         }
         entry
     }
@@ -582,8 +601,11 @@ impl GpuRenderer {
                     pane.current_match,
                 );
                 let is_cursor = show_cursor && row == cursor.row && col == cursor.col;
+                let cursor_active = pane.focused && pane.window_focused;
+                let block_cursor_active =
+                    is_cursor && cursor_active && pane.cursor_visible_phase && cursor.shape == CursorShape::Block;
 
-                if is_cursor && pane.focused {
+                if block_cursor_active {
                     bg_rgb = term.palette.cursor;
                     fg_rgb = term.palette.default_bg;
                 } else if let Some(is_current) = search_hit {
@@ -599,7 +621,7 @@ impl GpuRenderer {
                 }
 
                 if bg_rgb != default_bg
-                    || (is_cursor && pane.focused)
+                    || block_cursor_active
                     || is_selected
                     || search_hit.is_some()
                 {
@@ -612,15 +634,6 @@ impl GpuRenderer {
                         solid_uv,
                         bg_rgb,
                     );
-                }
-
-                // Hollow outline cursor on unfocused panes
-                if is_cursor && !pane.focused {
-                    let c = term.palette.cursor;
-                    Self::push_rect(&mut self.fg_instances, cell_x as f32, cell_y as f32, draw_w as f32, 1.0, solid_uv, c);
-                    Self::push_rect(&mut self.fg_instances, cell_x as f32, (cell_y + draw_h.saturating_sub(1)) as f32, draw_w as f32, 1.0, solid_uv, c);
-                    Self::push_rect(&mut self.fg_instances, cell_x as f32, cell_y as f32, 1.0, draw_h as f32, solid_uv, c);
-                    Self::push_rect(&mut self.fg_instances, (cell_x + draw_w.saturating_sub(1)) as f32, cell_y as f32, 1.0, draw_h as f32, solid_uv, c);
                 }
 
                 let fg_color = Self::rgb_to_f32(fg_rgb);
@@ -648,15 +661,244 @@ impl GpuRenderer {
                     }
                 }
 
-                if cell.flags.contains(CellFlags::UNDERLINE) || cell.link_id != 0 {
+                let mut ul_style = cell.flags.underline_style();
+                if ul_style == UnderlineStyle::None && cell.link_id != 0 {
+                    ul_style = UnderlineStyle::Single;
+                }
+                if ul_style != UnderlineStyle::None {
+                    let ul_color = cell
+                        .underline_color
+                        .map(|c| term.palette.resolve(c))
+                        .unwrap_or(fg_rgb);
                     let ul_y = (cell_y as i32 + baseline + 2)
-                        .clamp(rect.y as i32, clip_bottom as i32 - 1);
-                    Self::push_rect(&mut self.fg_instances, cell_x as f32, ul_y as f32, draw_w as f32, 1.0, solid_uv, fg_rgb);
+                        .clamp(rect.y as i32, clip_bottom as i32 - 1) as u32;
+                    match ul_style {
+                        UnderlineStyle::None => {}
+                        UnderlineStyle::Single => {
+                            Self::push_rect(
+                                &mut self.fg_instances,
+                                cell_x as f32,
+                                ul_y as f32,
+                                draw_w as f32,
+                                1.0,
+                                solid_uv,
+                                ul_color,
+                            );
+                        }
+                        UnderlineStyle::Double => {
+                            let y1 = ul_y.saturating_sub(1).max(cell_y);
+                            let y2 = (ul_y + 1).min(clip_bottom.saturating_sub(1));
+                            Self::push_rect(
+                                &mut self.fg_instances,
+                                cell_x as f32,
+                                y1 as f32,
+                                draw_w as f32,
+                                1.0,
+                                solid_uv,
+                                ul_color,
+                            );
+                            Self::push_rect(
+                                &mut self.fg_instances,
+                                cell_x as f32,
+                                y2 as f32,
+                                draw_w as f32,
+                                1.0,
+                                solid_uv,
+                                ul_color,
+                            );
+                        }
+                        UnderlineStyle::Dotted => {
+                            let mut x = cell_x;
+                            let end_x = cell_x + draw_w;
+                            while x < end_x {
+                                if x.is_multiple_of(3) {
+                                    let seg_w = 1u32.min(end_x - x);
+                                    Self::push_rect(
+                                        &mut self.fg_instances,
+                                        x as f32,
+                                        ul_y as f32,
+                                        seg_w as f32,
+                                        1.0,
+                                        solid_uv,
+                                        ul_color,
+                                    );
+                                }
+                                x += 1;
+                            }
+                        }
+                        UnderlineStyle::Dashed => {
+                            let dash_w = (cell_w / 2).max(3).min(draw_w);
+                            Self::push_rect(
+                                &mut self.fg_instances,
+                                cell_x as f32,
+                                ul_y as f32,
+                                dash_w as f32,
+                                1.0,
+                                solid_uv,
+                                ul_color,
+                            );
+                            if is_wide && draw_w > cell_w {
+                                let second_x = cell_x + cell_w;
+                                let second_w = dash_w.min((cell_x + draw_w).saturating_sub(second_x));
+                                Self::push_rect(
+                                    &mut self.fg_instances,
+                                    second_x as f32,
+                                    ul_y as f32,
+                                    second_w as f32,
+                                    1.0,
+                                    solid_uv,
+                                    ul_color,
+                                );
+                            }
+                        }
+                        UnderlineStyle::Curly => {
+                            let wave_h = (cell_h / 5).clamp(3, 5);
+                            let wave_y = ul_y
+                                .saturating_sub(wave_h / 2)
+                                .min(clip_bottom.saturating_sub(wave_h));
+                            let entry = self.pack_and_upload_curly(cell_w, wave_h);
+                            let tint = Self::rgb_to_f32(ul_color);
+                            let w1 = cell_w.min(draw_w);
+                            let u_scale1 = w1 as f32 / cell_w.max(1) as f32;
+                            self.fg_instances.push(QuadInstance {
+                                pos: [cell_x as f32, wave_y as f32],
+                                size: [w1 as f32, wave_h as f32],
+                                uv_pos: [entry.u0, entry.v0],
+                                uv_size: [entry.du * u_scale1, entry.dv],
+                                color: tint,
+                            });
+                            if is_wide && draw_w > cell_w {
+                                let x2 = cell_x + cell_w;
+                                let w2 = (cell_x + draw_w).saturating_sub(x2).min(cell_w);
+                                let u_scale2 = w2 as f32 / cell_w.max(1) as f32;
+                                self.fg_instances.push(QuadInstance {
+                                    pos: [x2 as f32, wave_y as f32],
+                                    size: [w2 as f32, wave_h as f32],
+                                    uv_pos: [entry.u0, entry.v0],
+                                    uv_size: [entry.du * u_scale2, entry.dv],
+                                    color: tint,
+                                });
+                            }
+                        }
+                    }
                 }
 
                 if cell.flags.contains(CellFlags::STRIKETHROUGH) {
                     let st_y = (cell_y + cell_h / 2).min(clip_bottom.saturating_sub(1));
                     Self::push_rect(&mut self.fg_instances, cell_x as f32, st_y as f32, draw_w as f32, 1.0, solid_uv, fg_rgb);
+                }
+
+                // Foreground cursor geometry (Bar / Underline when active; outline/dimmed when unfocused)
+                if is_cursor {
+                    if cursor_active {
+                        if pane.cursor_visible_phase {
+                            let c = term.palette.cursor;
+                            match cursor.shape {
+                                CursorShape::Block => {}
+                                CursorShape::Bar => {
+                                    let bar_w = (cell_w / 6).clamp(2, 3).min(draw_w);
+                                    Self::push_rect(
+                                        &mut self.fg_instances,
+                                        cell_x as f32,
+                                        cell_y as f32,
+                                        bar_w as f32,
+                                        draw_h as f32,
+                                        solid_uv,
+                                        c,
+                                    );
+                                }
+                                CursorShape::Underline => {
+                                    let bar_h = (cell_h / 8).clamp(2, 3).min(draw_h);
+                                    Self::push_rect(
+                                        &mut self.fg_instances,
+                                        cell_x as f32,
+                                        (cell_y + draw_h.saturating_sub(bar_h)) as f32,
+                                        draw_w as f32,
+                                        bar_h as f32,
+                                        solid_uv,
+                                        c,
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        let c = term.palette.cursor;
+                        match cursor.shape {
+                            CursorShape::Block => {
+                                Self::push_rect(&mut self.fg_instances, cell_x as f32, cell_y as f32, draw_w as f32, 1.0, solid_uv, c);
+                                Self::push_rect(&mut self.fg_instances, cell_x as f32, (cell_y + draw_h.saturating_sub(1)) as f32, draw_w as f32, 1.0, solid_uv, c);
+                                Self::push_rect(&mut self.fg_instances, cell_x as f32, cell_y as f32, 1.0, draw_h as f32, solid_uv, c);
+                                Self::push_rect(&mut self.fg_instances, (cell_x + draw_w.saturating_sub(1)) as f32, cell_y as f32, 1.0, draw_h as f32, solid_uv, c);
+                            }
+                            CursorShape::Bar => {
+                                let muted = mix_rgb(term.palette.default_bg, c, 0.55);
+                                Self::push_rect(&mut self.fg_instances, cell_x as f32, cell_y as f32, 1.0, draw_h as f32, solid_uv, muted);
+                            }
+                            CursorShape::Underline => {
+                                let muted = mix_rgb(term.palette.default_bg, c, 0.55);
+                                Self::push_rect(&mut self.fg_instances, cell_x as f32, (cell_y + draw_h.saturating_sub(1)) as f32, draw_w as f32, 1.0, solid_uv, muted);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Inline IME preedit composition overlay anchored at the active cursor
+        if pane.focused && pane.window_focused && term.scroll_offset() == 0 {
+            if let Some(preedit) = pane.ime_preedit.filter(|s| !s.is_empty()) {
+                let cx0 = rect.x + self.padding_x + (cursor.col as u32) * cell_w;
+                let cy0 = rect.y + self.padding_y + (cursor.row as u32) * cell_h;
+                if cx0 < clip_right && cy0 < clip_bottom {
+                    let cols_needed: u32 = preedit
+                        .chars()
+                        .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1).max(1) as u32)
+                        .sum();
+                    let box_w = (cols_needed * cell_w).min(clip_right.saturating_sub(cx0));
+                    let box_h = cell_h.min(clip_bottom.saturating_sub(cy0));
+                    let pre_bg = mix_rgb(term.palette.default_bg, term.palette.cursor, 0.24);
+                    Self::push_rect(
+                        &mut self.fg_instances,
+                        cx0 as f32,
+                        cy0 as f32,
+                        box_w as f32,
+                        box_h as f32,
+                        solid_uv,
+                        pre_bg,
+                    );
+                    Self::push_rect(
+                        &mut self.fg_instances,
+                        cx0 as f32,
+                        (cy0 + box_h.saturating_sub(2)) as f32,
+                        box_w as f32,
+                        2.0_f32.min(box_h as f32),
+                        solid_uv,
+                        term.palette.cursor,
+                    );
+                    let pre_fg = Self::rgb_to_f32(term.palette.default_fg);
+                    let mut x = cx0;
+                    for ch in preedit.chars() {
+                        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1).max(1) as u32 * cell_w;
+                        if x + cell_w > clip_right {
+                            break;
+                        }
+                        if ch != ' ' {
+                            let entry = self.pack_and_upload_glyph(ch, false, false);
+                            if entry.width > 0 && entry.height > 0 {
+                                let gx0 = x as i32 + entry.left;
+                                let gy0 = cy0 as i32 + baseline - entry.top;
+                                let tint = if entry.is_color { [1.0, 1.0, 1.0, 1.0] } else { pre_fg };
+                                self.fg_instances.push(QuadInstance {
+                                    pos: [gx0 as f32, gy0 as f32],
+                                    size: [entry.width as f32, entry.height as f32],
+                                    uv_pos: [entry.u0, entry.v0],
+                                    uv_size: [entry.du, entry.dv],
+                                    color: tint,
+                                });
+                            }
+                        }
+                        x += cw;
+                    }
                 }
             }
         }
