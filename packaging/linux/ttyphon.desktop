@@ -1,0 +1,30 @@
+[Desktop Entry]
+Type=Application
+Name=ttyphon
+GenericName=Terminal Emulator
+GenericName[pt_BR]=Emulador de Terminal
+GenericName[es]=Emulador de Terminal
+GenericName[fr]=Émulateur de Terminal
+GenericName[de]=Terminalemulator
+Comment=Modern Linux terminal emulator in Rust with hybrid GPU/CPU renderer and built-in MCP server
+Comment[pt_BR]=Emulador de terminal Linux moderno em Rust com renderização híbrida GPU/CPU e servidor MCP embutido
+Comment[es]=Emulador de terminal Linux moderno en Rust con renderizado híbrido GPU/CPU y servidor MCP integrado
+Comment[fr]=Émulateur de terminal Linux moderne en Rust avec rendu hybride GPU/CPU et serveur MCP intégré
+Comment[de]=Moderner Linux-Terminalemulator in Rust mit hybridem GPU/CPU-Renderer und integriertem MCP-Server
+Exec=ttyphon
+TryExec=ttyphon
+Icon=ttyphon
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;cmd;terminal;mcp;rust;
+StartupNotify=true
+StartupWMClass=ttyphon
+Actions=NewWindow;
+
+[Desktop Action NewWindow]
+Name=New Window
+Name[pt_BR]=Nova Janela
+Name[es]=Nueva Ventana
+Name[fr]=Nouvelle Fenêtre
+Name[de]=Neues Fenster
+Exec=ttyphon

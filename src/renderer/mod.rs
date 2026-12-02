@@ -9,6 +9,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes};
 
 use crate::menu::MenuRenderData;
+use crate::palette_cmd::CommandPaletteRenderData;
 use crate::preferences::PreferencesRenderData;
 use crate::terminal::cell::Rgb;
 use crate::terminal::palette::Palette;
@@ -42,6 +43,7 @@ pub struct PaneRenderView<'a> {
     pub window_focused: bool,
     pub cursor_visible_phase: bool,
     pub show_prompt_markers: bool,
+    pub ligatures_enabled: bool,
     pub ime_preedit: Option<&'a str>,
     pub search_matches: &'a [SearchMatch],
     pub current_match: Option<usize>,
@@ -50,6 +52,7 @@ pub struct PaneRenderView<'a> {
 pub struct TabBarItem<'a> {
     pub title: &'a str,
     pub active: bool,
+    pub has_activity: bool,
 }
 
 pub struct SearchOverlay<'a> {
@@ -59,16 +62,48 @@ pub struct SearchOverlay<'a> {
     pub total_matches: usize,
 }
 
+pub struct RenameTabRenderData<'a> {
+    pub prompt: &'a str,
+    pub value: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfirmDialogRenderData {
+    pub rect: Rect,
+    pub title: &'static str,
+    pub body: String,
+    pub allow_btn: Rect,
+    pub allow_label: &'static str,
+    pub allow_hovered: bool,
+    pub deny_btn: Rect,
+    pub deny_label: &'static str,
+    pub deny_hovered: bool,
+}
+
 pub struct RenderFrame<'a> {
     pub panes: &'a [PaneRenderView<'a>],
     pub dividers: &'a [Rect],
     pub tabs: &'a [TabBarItem<'a>],
     pub tab_bar_y: u32,
     pub tab_bar_height: u32,
+    pub opacity: f32,
+    pub transparent_chrome: bool,
     pub menu: Option<&'a MenuRenderData>,
     pub preferences: Option<&'a PreferencesRenderData>,
+    pub command_palette: Option<&'a CommandPaletteRenderData>,
+    pub confirm_dialog: Option<&'a ConfirmDialogRenderData>,
+    pub rename_tab: Option<RenameTabRenderData<'a>>,
     pub search: Option<SearchOverlay<'a>>,
     pub palette: &'a Palette,
+}
+
+/// Returns `true` for ASCII operator characters commonly combined into programming ligatures.
+#[inline]
+pub fn is_ligature_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '-' | '>' | '<' | '=' | '!' | ':' | '.' | '&' | '|' | '/' | '*' | '+' | '~' | '^' | '?' | '#'
+    )
 }
 
 /// Abstract renderer trait decoupling terminal emulation from graphics backends.

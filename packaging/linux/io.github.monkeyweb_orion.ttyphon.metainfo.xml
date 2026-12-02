@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.monkeyweb_orion.ttyphon</id>
+  <name>ttyphon</name>
+  <summary>Modern Linux terminal emulator in Rust with hybrid GPU/CPU rendering and built-in MCP</summary>
+  <metadata_license>FSFAP</metadata_license>
+  <project_license>MIT</project_license>
+  <launchable type="desktop-id">ttyphon.desktop</launchable>
+  <url type="homepage">https://github.com/monkeyweb-orion/ttyphon</url>
+  <url type="bugtracker">https://github.com/monkeyweb-orion/ttyphon/issues</url>
+  <developer_name>Fernando</developer_name>
+  <description>
+    <p>
+      ttyphon is a Linux terminal emulator built from scratch in Rust featuring a hybrid OpenGL GPU
+      and CPU (softbuffer) renderer, native cosmic-text typography with programming ligatures and
+      grapheme clusters, tabs and resizable splits with Pane Zoom, automatic text reflow, modern
+      underlines, Kitty Graphics inline images, OSC 133 semantic shell integration, and a built-in
+      Model Context Protocol (MCP) server for AI workflows.
+    </p>
+  </description>
+  <categories>
+    <category>System</category>
+    <category>TerminalEmulator</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <provides>
+    <binary>ttyphon</binary>
+  </provides>
+  <releases>
+    <release version="0.2.0" date="2026-12-02">
+      <description>
+        <p>First packaged Linux release with reflow, DECSCUSR cursor styles, modern underlines, IME support, split resizing, Pane Zoom, Command Palette, configurable TOML keybindings, Kitty Graphics inline images, ligatures, and 9 built-in MCP tools with interactive UI approval.</p>
+      </description>
+    </release>
+  </releases>
+</component>

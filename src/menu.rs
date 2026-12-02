@@ -20,6 +20,8 @@ pub enum MenuAction {
     ZoomReset,
     TogglePaneZoom,
     EqualizeSplits,
+    OpenCommandPalette,
+    RenameTab,
     ToggleMenuBar,
     ResetTerminal,
     ToggleIpc,
@@ -130,6 +132,16 @@ fn category_entries(idx: usize, s: &'static Strings) -> Vec<MenuEntry> {
                 label: s.act_equalize_splits,
                 shortcut: "Ctrl+Alt+0",
                 action: MenuAction::EqualizeSplits,
+            },
+            MenuEntry::Item {
+                label: s.act_rename_tab,
+                shortcut: "Ctrl+Shift+R",
+                action: MenuAction::RenameTab,
+            },
+            MenuEntry::Item {
+                label: s.act_command_palette,
+                shortcut: "Ctrl+Shift+P",
+                action: MenuAction::OpenCommandPalette,
             },
             MenuEntry::Separator,
             MenuEntry::Item {

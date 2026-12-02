@@ -7,6 +7,7 @@ mod input;
 mod ipc;
 mod mcp;
 mod menu;
+mod palette_cmd;
 mod preferences;
 mod pty;
 mod renderer;

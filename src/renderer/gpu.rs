@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -14,12 +15,14 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes};
 
 use crate::menu::{MenuEntry, MenuRenderData};
+use crate::palette_cmd::CommandPaletteRenderData;
 use crate::preferences::PreferencesRenderData;
 use crate::renderer::atlas::{GlyphAtlasPacker, ATLAS_SIZE};
 use crate::renderer::font::FontAtlas;
 use crate::renderer::{
-    match_highlight_at, mix_rgb, PaneRenderView, RenderFrame, Renderer, RendererOptions,
-    SearchOverlay, TabBarItem, SEARCH_CURRENT_BG, SEARCH_CURRENT_FG, SEARCH_MATCH_BG,
+    is_ligature_char, match_highlight_at, mix_rgb, ConfirmDialogRenderData, PaneRenderView,
+    RenameTabRenderData, RenderFrame, Renderer, RendererOptions, SearchOverlay, TabBarItem,
+    SEARCH_CURRENT_BG, SEARCH_CURRENT_FG, SEARCH_MATCH_BG,
 };
 use crate::terminal::cell::{CellFlags, Color, CursorShape, Rgb, UnderlineStyle};
 use crate::terminal::palette::Palette;
@@ -137,8 +140,11 @@ pub struct GpuRenderer {
     u_viewport: Option<glow::UniformLocation>,
     font: FontAtlas,
     atlas: GlyphAtlasPacker,
+    image_textures: HashMap<(u32, usize), glow::Texture>,
+    pending_images: Vec<(glow::Texture, QuadInstance)>,
     bg_instances: Vec<QuadInstance>,
     fg_instances: Vec<QuadInstance>,
+    chrome_bg_instances: Vec<QuadInstance>,
     overlay_instances: Vec<QuadInstance>,
     width: u32,
     height: u32,
@@ -154,26 +160,53 @@ impl GpuRenderer {
         options: &RendererOptions,
         reject_software: bool,
     ) -> Result<(Arc<Window>, Self), String> {
-        let template = ConfigTemplateBuilder::new()
-            .with_alpha_size(0)
-            .with_depth_size(0)
-            .with_stencil_size(0);
-
-        let display_builder = DisplayBuilder::new().with_window_attributes(Some(window_attrs));
-
-        let (window, gl_config) = display_builder
-            .build(event_loop, template, |configs| {
-                configs
-                    .reduce(|accum, config| {
-                        if config.num_samples() < accum.num_samples() {
+        let pick_config = |configs: Box<dyn Iterator<Item = glutin::config::Config> + '_>| {
+            configs
+                .reduce(|accum, config| {
+                    let t_cfg = config.supports_transparency().unwrap_or(false);
+                    let t_acc = accum.supports_transparency().unwrap_or(false);
+                    if t_cfg != t_acc {
+                        return if t_cfg { config } else { accum };
+                    }
+                    if config.num_samples() != accum.num_samples() {
+                        return if config.num_samples() < accum.num_samples() {
                             config
                         } else {
                             accum
-                        }
-                    })
-                    .unwrap()
-            })
-            .map_err(|e| format!("GL display/window build failed: {e}"))?;
+                        };
+                    }
+                    if config.alpha_size() > accum.alpha_size() {
+                        config
+                    } else {
+                        accum
+                    }
+                })
+                .unwrap()
+        };
+
+        let transparent_template = ConfigTemplateBuilder::new()
+            .with_alpha_size(8)
+            .with_transparency(true)
+            .with_depth_size(0)
+            .with_stencil_size(0);
+
+        let build_result = DisplayBuilder::new()
+            .with_window_attributes(Some(window_attrs.clone()))
+            .build(event_loop, transparent_template, pick_config);
+
+        let (window, gl_config) = match build_result {
+            Ok(pair) => pair,
+            Err(_) => {
+                let fallback_template = ConfigTemplateBuilder::new()
+                    .with_alpha_size(8)
+                    .with_depth_size(0)
+                    .with_stencil_size(0);
+                DisplayBuilder::new()
+                    .with_window_attributes(Some(window_attrs))
+                    .build(event_loop, fallback_template, pick_config)
+                    .map_err(|e| format!("GL display/window build failed: {e}"))?
+            }
+        };
 
         let window =
             window.ok_or_else(|| "GL display builder did not create a window".to_string())?;
@@ -269,8 +302,11 @@ impl GpuRenderer {
             u_viewport,
             font,
             atlas,
+            image_textures: HashMap::new(),
+            pending_images: Vec::new(),
             bg_instances: Vec::with_capacity(4096),
             fg_instances: Vec::with_capacity(4096),
+            chrome_bg_instances: Vec::with_capacity(64),
             overlay_instances: Vec::with_capacity(512),
             width,
             height,
@@ -366,7 +402,13 @@ impl GpuRenderer {
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
 
         gl.enable(glow::BLEND);
-        gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        // Premultiplied-alpha Porter-Duff SRC_OVER: keeps anti-aliased text crisp on transparent backgrounds
+        gl.blend_func_separate(
+            glow::SRC_ALPHA,
+            glow::ONE_MINUS_SRC_ALPHA,
+            glow::ONE,
+            glow::ONE_MINUS_SRC_ALPHA,
+        );
         gl.viewport(0, 0, width as i32, height as i32);
 
         Ok((program, vao, instance_vbo, atlas_tex, u_viewport))
@@ -460,6 +502,35 @@ impl GpuRenderer {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn push_rect_premul(
+        list: &mut Vec<QuadInstance>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        solid_uv: (f32, f32),
+        color: Rgb,
+        alpha: f32,
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let a = alpha.clamp(0.0, 1.0);
+        list.push(QuadInstance {
+            pos: [x, y],
+            size: [w, h],
+            uv_pos: [solid_uv.0, solid_uv.1],
+            uv_size: [0.0, 0.0],
+            color: [
+                color.r as f32 / 255.0 * a,
+                color.g as f32 / 255.0 * a,
+                color.b as f32 / 255.0 * a,
+                a,
+            ],
+        });
+    }
+
     fn upload_atlas_patch(&mut self, up: crate::renderer::atlas::PendingUpload) {
         unsafe {
             self.gl.active_texture(glow::TEXTURE0);
@@ -508,6 +579,59 @@ impl GpuRenderer {
             self.upload_atlas_patch(up);
         }
         entry
+    }
+
+    fn pack_and_upload_str(
+        &mut self,
+        text: &str,
+        bold: bool,
+        italic: bool,
+    ) -> crate::renderer::atlas::AtlasEntry {
+        let (entry, upload) = self.atlas.get_or_pack_str(&mut self.font, text, bold, italic);
+        if self.atlas.needs_full_clear {
+            self.clear_atlas_texture();
+        }
+        if let Some(up) = upload {
+            self.upload_atlas_patch(up);
+        }
+        entry
+    }
+
+    fn get_or_upload_image_texture(
+        &mut self,
+        image_id: u32,
+        pixel_w: u32,
+        pixel_h: u32,
+        rgba: &Arc<Vec<u8>>,
+    ) -> Option<glow::Texture> {
+        let key = (image_id, Arc::as_ptr(rgba) as usize);
+        if let Some(&tex) = self.image_textures.get(&key) {
+            return Some(tex);
+        }
+        unsafe {
+            let tex = self.gl.create_texture().ok()?;
+            self.gl.active_texture(glow::TEXTURE0);
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            self.gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                pixel_w as i32,
+                pixel_h as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(rgba.as_slice())),
+            );
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas_tex));
+            self.image_textures.insert(key, tex);
+            Some(tex)
+        }
     }
 
     fn push_overlay_text(&mut self, x_start: u32, y_top: u32, max_x: u32, text: &str, fg: Rgb, bold: bool) {
@@ -580,6 +704,7 @@ impl GpuRenderer {
                 }
             }
 
+            let mut skip_ligature_until = 0usize;
             for col in 0..term.cols() {
                 let cell_x = rect.x + self.padding_x + (col as u32) * cell_w;
                 if cell_x >= clip_right {
@@ -659,10 +784,58 @@ impl GpuRenderer {
 
                 let fg_color = Self::rgb_to_f32(fg_rgb);
 
-                if cell.ch != ' ' && !cell.flags.contains(CellFlags::HIDDEN) {
+                if col >= skip_ligature_until && cell.ch != ' ' && !cell.flags.contains(CellFlags::HIDDEN) {
                     let bold = cell.flags.contains(CellFlags::BOLD);
                     let italic = cell.flags.contains(CellFlags::ITALIC);
-                    let entry = self.pack_and_upload_glyph(cell.ch, bold, italic);
+                    let entry = if cell.extra_id > 0 {
+                        if let Some(cluster) = term.cell_grapheme(cell.extra_id) {
+                            self.pack_and_upload_str(cluster, bold, italic)
+                        } else {
+                            self.pack_and_upload_glyph(cell.ch, bold, italic)
+                        }
+                    } else if pane.ligatures_enabled
+                        && is_ligature_char(cell.ch)
+                        && !is_cursor
+                        && !is_selected
+                        && search_hit.is_none()
+                    {
+                        let mut run = String::with_capacity(4);
+                        run.push(cell.ch);
+                        let mut next_col = col + 1;
+                        while next_col < term.cols() && run.len() < 4 {
+                            let nc = term.visible_cell(row, next_col);
+                            if nc.extra_id == 0
+                                && is_ligature_char(nc.ch)
+                                && nc.fg == cell.fg
+                                && nc.bg == cell.bg
+                                && nc.flags == cell.flags
+                                && nc.link_id == cell.link_id
+                                && !(show_cursor && row == cursor.row && next_col == cursor.col)
+                                && !term.is_visible_cell_selected(row, next_col)
+                                && match_highlight_at(
+                                    term,
+                                    row,
+                                    next_col,
+                                    pane.search_matches,
+                                    pane.current_match,
+                                )
+                                .is_none()
+                            {
+                                run.push(nc.ch);
+                                next_col += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if run.len() >= 2 {
+                            skip_ligature_until = col + run.len();
+                            self.pack_and_upload_str(&run, bold, italic)
+                        } else {
+                            self.pack_and_upload_glyph(cell.ch, bold, italic)
+                        }
+                    } else {
+                        self.pack_and_upload_glyph(cell.ch, bold, italic)
+                    };
 
                     if entry.width > 0 && entry.height > 0 {
                         let gx0 = cell_x as i32 + entry.left;
@@ -865,6 +1038,49 @@ impl GpuRenderer {
             }
         }
 
+        // Kitty Graphics Protocol inline images
+        if !term.modes.alternate_screen {
+            let vis_start = term.scrollback_len().saturating_sub(term.scroll_offset());
+            let vis_end = vis_start + term.rows();
+            for p in term.image_placements() {
+                if p.abs_row + p.rows <= vis_start || p.abs_row >= vis_end {
+                    continue;
+                }
+                let Some(tex) = self.get_or_upload_image_texture(p.image_id, p.pixel_w, p.pixel_h, &p.rgba) else {
+                    continue;
+                };
+                let full_x = rect.x + self.padding_x + (p.col as u32) * cell_w;
+                let full_w = (p.cols as u32) * cell_w;
+                let full_h = (p.rows as u32) * cell_h;
+                let row_delta = p.abs_row as i64 - vis_start as i64;
+                let full_y = (rect.y + self.padding_y) as i64 + row_delta * cell_h as i64;
+
+                let draw_x0 = full_x.max(rect.x);
+                let draw_x1 = (full_x + full_w).min(clip_right);
+                let draw_y0 = full_y.max(rect.y as i64) as u32;
+                let draw_y1 = (full_y + full_h as i64).min(clip_bottom as i64).max(0) as u32;
+                if draw_x1 <= draw_x0 || draw_y1 <= draw_y0 {
+                    continue;
+                }
+
+                let u0 = (draw_x0 - full_x) as f32 / full_w.max(1) as f32;
+                let du = (draw_x1 - draw_x0) as f32 / full_w.max(1) as f32;
+                let v0 = (draw_y0 as i64 - full_y) as f32 / full_h.max(1) as f32;
+                let dv = (draw_y1 - draw_y0) as f32 / full_h.max(1) as f32;
+
+                self.pending_images.push((
+                    tex,
+                    QuadInstance {
+                        pos: [draw_x0 as f32, draw_y0 as f32],
+                        size: [(draw_x1 - draw_x0) as f32, (draw_y1 - draw_y0) as f32],
+                        uv_pos: [u0, v0],
+                        uv_size: [du, dv],
+                        color: [1.0, 1.0, 1.0, 1.0],
+                    },
+                ));
+            }
+        }
+
         // Inline IME preedit composition overlay anchored at the active cursor
         if pane.focused && pane.window_focused && term.scroll_offset() == 0 {
             if let Some(preedit) = pane.ime_preedit.filter(|s| !s.is_empty()) {
@@ -950,6 +1166,7 @@ impl GpuRenderer {
         bar_h: u32,
         palette: &Palette,
         solid_uv: (f32, f32),
+        bar_alpha: f32,
     ) {
         if tabs.len() <= 1 || bar_h == 0 {
             return;
@@ -959,8 +1176,10 @@ impl GpuRenderer {
         let active_bg = mix_rgb(palette.default_bg, palette.cursor, 0.22);
         let divider_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.16);
 
-        Self::push_rect(&mut self.overlay_instances, 0.0, y_offset as f32, fb_w as f32, bar_h as f32, solid_uv, bar_bg);
-        Self::push_rect(&mut self.overlay_instances, 0.0, (y_offset + bar_h.saturating_sub(1)) as f32, fb_w as f32, 1.0, solid_uv, divider_bg);
+        Self::push_rect_premul(&mut self.chrome_bg_instances, 0.0, y_offset as f32, fb_w as f32, bar_h as f32, solid_uv, bar_bg, bar_alpha);
+        if bar_alpha > 0.0 {
+            Self::push_rect_premul(&mut self.chrome_bg_instances, 0.0, (y_offset + bar_h.saturating_sub(1)) as f32, fb_w as f32, 1.0, solid_uv, divider_bg, bar_alpha);
+        }
 
         let tab_w = (fb_w / tabs.len() as u32).max(1);
         let (_, cell_h) = self.font.cell_size();
@@ -974,11 +1193,16 @@ impl GpuRenderer {
                 tab_w
             };
             if tab.active {
-                Self::push_rect(&mut self.overlay_instances, x0 as f32, y_offset as f32, w as f32, bar_h.saturating_sub(1) as f32, solid_uv, active_bg);
+                let active_alpha = if bar_alpha > 0.0 {
+                    (bar_alpha + 0.08).min(1.0)
+                } else {
+                    0.0
+                };
+                Self::push_rect_premul(&mut self.chrome_bg_instances, x0 as f32, y_offset as f32, w as f32, bar_h.saturating_sub(1) as f32, solid_uv, active_bg, active_alpha);
                 Self::push_rect(&mut self.overlay_instances, x0 as f32, (y_offset + bar_h.saturating_sub(2)) as f32, w as f32, 2.0, solid_uv, palette.cursor);
             }
-            if i > 0 {
-                Self::push_rect(&mut self.overlay_instances, x0 as f32, (y_offset + 3) as f32, 1.0, bar_h.saturating_sub(6) as f32, solid_uv, divider_bg);
+            if i > 0 && bar_alpha > 0.0 {
+                Self::push_rect_premul(&mut self.chrome_bg_instances, x0 as f32, (y_offset + 3) as f32, 1.0, bar_h.saturating_sub(6) as f32, solid_uv, divider_bg, bar_alpha);
             }
 
             let label = format!(" {}: {} ", i + 1, tab.title);
@@ -987,7 +1211,21 @@ impl GpuRenderer {
             } else {
                 Self::dim_rgb(palette.default_fg)
             };
-            self.push_overlay_text(x0 + 6, text_y, x0 + w.saturating_sub(6), &label, fg, tab.active);
+            let mut text_x = x0 + 6;
+            if !tab.active && tab.has_activity && w > 18 {
+                let dot_y = y_offset + bar_h.saturating_sub(6) / 2;
+                Self::push_rect(
+                    &mut self.overlay_instances,
+                    (x0 + 6) as f32,
+                    dot_y as f32,
+                    5.0,
+                    5.0,
+                    solid_uv,
+                    palette.cursor,
+                );
+                text_x = x0 + 13;
+            }
+            self.push_overlay_text(text_x, text_y, x0 + w.saturating_sub(6), &label, fg, tab.active);
         }
     }
 
@@ -996,6 +1234,7 @@ impl GpuRenderer {
         menu: &MenuRenderData,
         palette: &Palette,
         solid_uv: (f32, f32),
+        bar_alpha: f32,
     ) {
         let fb_w = self.width;
         let (cell_w, cell_h) = self.font.cell_size();
@@ -1004,8 +1243,10 @@ impl GpuRenderer {
         let border_col = mix_rgb(palette.default_bg, palette.default_fg, 0.22);
 
         if menu.bar_height > 0 {
-            Self::push_rect(&mut self.overlay_instances, 0.0, 0.0, fb_w as f32, menu.bar_height as f32, solid_uv, bar_bg);
-            Self::push_rect(&mut self.overlay_instances, 0.0, menu.bar_height.saturating_sub(1) as f32, fb_w as f32, 1.0, solid_uv, border_col);
+            Self::push_rect_premul(&mut self.chrome_bg_instances, 0.0, 0.0, fb_w as f32, menu.bar_height as f32, solid_uv, bar_bg, bar_alpha);
+            if bar_alpha > 0.0 {
+                Self::push_rect_premul(&mut self.chrome_bg_instances, 0.0, menu.bar_height.saturating_sub(1) as f32, fb_w as f32, 1.0, solid_uv, border_col, bar_alpha);
+            }
 
             let text_y = menu.bar_height.saturating_sub(cell_h) / 2;
             for btn in &menu.bar_buttons {
@@ -1283,6 +1524,162 @@ impl GpuRenderer {
             false,
         );
     }
+
+    fn enqueue_command_palette(
+        &mut self,
+        pal: &CommandPaletteRenderData,
+        palette: &Palette,
+        solid_uv: (f32, f32),
+    ) {
+        let (cell_w, cell_h) = self.font.cell_size();
+        let panel_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.09);
+        let input_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.16);
+        let sel_bg = mix_rgb(palette.default_bg, palette.cursor, 0.34);
+        let hov_bg = mix_rgb(palette.default_bg, palette.cursor, 0.18);
+        let border = palette.cursor;
+        let r = pal.rect;
+
+        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, r.w as f32, r.h as f32, solid_uv, panel_bg);
+        self.push_overlay_text(r.x + 12, r.y + 5, r.x + r.w.saturating_sub(12), pal.title, palette.cursor, true);
+
+        let ir = pal.input_rect;
+        Self::push_rect(&mut self.overlay_instances, ir.x as f32, ir.y as f32, ir.w as f32, ir.h as f32, solid_uv, input_bg);
+        let prompt_line = format!("> {}_", pal.query);
+        self.push_overlay_text(
+            ir.x + 8,
+            ir.y + ir.h.saturating_sub(cell_h) / 2,
+            ir.x + ir.w.saturating_sub(8),
+            &prompt_line,
+            palette.default_fg,
+            false,
+        );
+
+        for row in &pal.rows {
+            if row.selected {
+                Self::push_rect(&mut self.overlay_instances, row.rect.x as f32, row.rect.y as f32, row.rect.w as f32, row.rect.h as f32, solid_uv, sel_bg);
+            } else if row.hovered {
+                Self::push_rect(&mut self.overlay_instances, row.rect.x as f32, row.rect.y as f32, row.rect.w as f32, row.rect.h as f32, solid_uv, hov_bg);
+            }
+            let ty = row.rect.y + row.rect.h.saturating_sub(cell_h) / 2;
+            let sc_w = row.shortcut.chars().count() as u32 * cell_w;
+            let sc_x = row.rect.x + row.rect.w.saturating_sub(sc_w + 10);
+            self.push_overlay_text(
+                row.rect.x + 10,
+                ty,
+                sc_x.saturating_sub(8),
+                &row.label,
+                palette.default_fg,
+                row.selected,
+            );
+            if !row.shortcut.is_empty() {
+                self.push_overlay_text(
+                    sc_x,
+                    ty,
+                    row.rect.x + row.rect.w.saturating_sub(6),
+                    row.shortcut,
+                    Self::dim_rgb(palette.default_fg),
+                    false,
+                );
+            }
+        }
+
+        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, r.w as f32, 1.0, solid_uv, border);
+        Self::push_rect(&mut self.overlay_instances, r.x as f32, (r.y + r.h.saturating_sub(1)) as f32, r.w as f32, 1.0, solid_uv, border);
+        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, 1.0, r.h as f32, solid_uv, border);
+        Self::push_rect(&mut self.overlay_instances, (r.x + r.w.saturating_sub(1)) as f32, r.y as f32, 1.0, r.h as f32, solid_uv, border);
+    }
+
+    fn enqueue_confirm_dialog(
+        &mut self,
+        dlg: &ConfirmDialogRenderData,
+        palette: &Palette,
+        solid_uv: (f32, f32),
+    ) {
+        let (cell_w, cell_h) = self.font.cell_size();
+        let panel_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.10);
+        let btn_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.16);
+        let border = palette.cursor;
+        let r = dlg.rect;
+
+        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, r.w as f32, r.h as f32, solid_uv, panel_bg);
+        self.push_overlay_text(r.x + 14, r.y + 10, r.x + r.w.saturating_sub(14), dlg.title, palette.cursor, true);
+
+        let body_y = r.y + cell_h + 22;
+        self.push_overlay_text(r.x + 14, body_y, r.x + r.w.saturating_sub(14), &dlg.body, palette.default_fg, false);
+
+        let allow_bg = if dlg.allow_hovered {
+            palette.cursor
+        } else {
+            mix_rgb(palette.default_bg, palette.cursor, 0.35)
+        };
+        let allow_fg = if dlg.allow_hovered {
+            palette.default_bg
+        } else {
+            palette.default_fg
+        };
+        Self::push_rect(&mut self.overlay_instances, dlg.allow_btn.x as f32, dlg.allow_btn.y as f32, dlg.allow_btn.w as f32, dlg.allow_btn.h as f32, solid_uv, allow_bg);
+        let aw = dlg.allow_label.chars().count() as u32 * cell_w;
+        self.push_overlay_text(
+            dlg.allow_btn.x + dlg.allow_btn.w.saturating_sub(aw) / 2,
+            dlg.allow_btn.y + dlg.allow_btn.h.saturating_sub(cell_h) / 2,
+            dlg.allow_btn.x + dlg.allow_btn.w,
+            dlg.allow_label,
+            allow_fg,
+            true,
+        );
+
+        let deny_bg = if dlg.deny_hovered {
+            mix_rgb(palette.default_bg, palette.ansi[1], 0.45)
+        } else {
+            btn_bg
+        };
+        Self::push_rect(&mut self.overlay_instances, dlg.deny_btn.x as f32, dlg.deny_btn.y as f32, dlg.deny_btn.w as f32, dlg.deny_btn.h as f32, solid_uv, deny_bg);
+        let dw = dlg.deny_label.chars().count() as u32 * cell_w;
+        self.push_overlay_text(
+            dlg.deny_btn.x + dlg.deny_btn.w.saturating_sub(dw) / 2,
+            dlg.deny_btn.y + dlg.deny_btn.h.saturating_sub(cell_h) / 2,
+            dlg.deny_btn.x + dlg.deny_btn.w,
+            dlg.deny_label,
+            palette.default_fg,
+            false,
+        );
+
+        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, r.w as f32, 1.0, solid_uv, border);
+        Self::push_rect(&mut self.overlay_instances, r.x as f32, (r.y + r.h.saturating_sub(1)) as f32, r.w as f32, 1.0, solid_uv, border);
+        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, 1.0, r.h as f32, solid_uv, border);
+        Self::push_rect(&mut self.overlay_instances, (r.x + r.w.saturating_sub(1)) as f32, r.y as f32, 1.0, r.h as f32, solid_uv, border);
+    }
+
+    fn enqueue_rename_tab(
+        &mut self,
+        rename: &RenameTabRenderData<'_>,
+        palette: &Palette,
+        solid_uv: (f32, f32),
+    ) {
+        let (_, cell_h) = self.font.cell_size();
+        let bar_h = cell_h + 14;
+        let bar_w = self.width.min(440);
+        let x0 = self.width.saturating_sub(bar_w) / 2;
+        let y0 = 42.min(self.height.saturating_sub(bar_h));
+
+        let bg = mix_rgb(palette.default_bg, palette.default_fg, 0.12);
+        let border = palette.cursor;
+        Self::push_rect(&mut self.overlay_instances, x0 as f32, y0 as f32, bar_w as f32, bar_h as f32, solid_uv, bg);
+        Self::push_rect(&mut self.overlay_instances, x0 as f32, y0 as f32, bar_w as f32, 1.0, solid_uv, border);
+        Self::push_rect(&mut self.overlay_instances, x0 as f32, (y0 + bar_h - 1) as f32, bar_w as f32, 1.0, solid_uv, border);
+        Self::push_rect(&mut self.overlay_instances, x0 as f32, y0 as f32, 1.0, bar_h as f32, solid_uv, border);
+        Self::push_rect(&mut self.overlay_instances, (x0 + bar_w - 1) as f32, y0 as f32, 1.0, bar_h as f32, solid_uv, border);
+
+        let text = format!("{}: {}_", rename.prompt, rename.value);
+        self.push_overlay_text(
+            x0 + 10,
+            y0 + bar_h.saturating_sub(cell_h) / 2,
+            x0 + bar_w.saturating_sub(10),
+            &text,
+            palette.default_fg,
+            false,
+        );
+    }
 }
 
 impl Renderer for GpuRenderer {
@@ -1356,10 +1753,31 @@ impl Renderer for GpuRenderer {
 
         self.bg_instances.clear();
         self.fg_instances.clear();
+        self.chrome_bg_instances.clear();
         self.overlay_instances.clear();
+        self.pending_images.clear();
 
+        let mut active_img_keys: HashSet<(u32, usize)> = HashSet::new();
         for pane in frame.panes {
+            for p in pane.terminal.image_placements() {
+                active_img_keys.insert((p.image_id, Arc::as_ptr(&p.rgba) as usize));
+            }
             self.enqueue_pane(pane, default_bg, solid_uv);
+        }
+
+        // Prune GPU textures for images that were deleted or evicted from scrollback
+        let stale: Vec<(u32, usize)> = self
+            .image_textures
+            .keys()
+            .copied()
+            .filter(|k| !active_img_keys.contains(k))
+            .collect();
+        for key in stale {
+            if let Some(tex) = self.image_textures.remove(&key) {
+                unsafe {
+                    self.gl.delete_texture(tex);
+                }
+            }
         }
 
         let divider_color = mix_rgb(frame.palette.default_bg, frame.palette.default_fg, 0.22);
@@ -1389,12 +1807,20 @@ impl Renderer for GpuRenderer {
             }
         }
 
+        let alpha = if frame.opacity.is_finite() {
+            frame.opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let bar_alpha = if frame.transparent_chrome { alpha } else { 1.0 };
+
         self.enqueue_tab_bar(
             frame.tabs,
             frame.tab_bar_y,
             frame.tab_bar_height,
             frame.palette,
             solid_uv,
+            bar_alpha,
         );
 
         if let Some(ref search) = frame.search {
@@ -1402,44 +1828,125 @@ impl Renderer for GpuRenderer {
         }
 
         if let Some(menu) = frame.menu {
-            self.enqueue_menu(menu, frame.palette, solid_uv);
+            self.enqueue_menu(menu, frame.palette, solid_uv, bar_alpha);
         }
 
         if let Some(prefs) = frame.preferences {
             self.enqueue_preferences(prefs, frame.palette, solid_uv);
         }
 
-        // Single ordered draw call: backgrounds -> glyphs/decorations -> chrome/overlays
+        if let Some(pal) = frame.command_palette {
+            self.enqueue_command_palette(pal, frame.palette, solid_uv);
+        }
+
+        if let Some(ref rename) = frame.rename_tab {
+            self.enqueue_rename_tab(rename, frame.palette, solid_uv);
+        }
+
+        if let Some(dlg) = frame.confirm_dialog {
+            self.enqueue_confirm_dialog(dlg, frame.palette, solid_uv);
+        }
+
+        // Combine backgrounds + glyphs/decorations; draw inline images & translucent chrome bars before overlays
         self.bg_instances.extend_from_slice(&self.fg_instances);
-        self.bg_instances.extend_from_slice(&self.overlay_instances);
 
         unsafe {
             self.gl.clear_color(
-                default_bg.r as f32 / 255.0,
-                default_bg.g as f32 / 255.0,
-                default_bg.b as f32 / 255.0,
-                1.0,
+                default_bg.r as f32 / 255.0 * alpha,
+                default_bg.g as f32 / 255.0 * alpha,
+                default_bg.b as f32 / 255.0 * alpha,
+                alpha,
             );
             self.gl.clear(glow::COLOR_BUFFER_BIT);
 
-            if !self.bg_instances.is_empty() {
-                self.gl.use_program(Some(self.program));
-                self.gl.uniform_2_f32(self.u_viewport.as_ref(), fb_w, fb_h);
-                self.gl.active_texture(glow::TEXTURE0);
-                self.gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas_tex));
-                self.gl.bind_vertex_array(Some(self.vao));
-                self.gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
+            self.gl.use_program(Some(self.program));
+            self.gl.uniform_2_f32(self.u_viewport.as_ref(), fb_w, fb_h);
+            self.gl.active_texture(glow::TEXTURE0);
+            self.gl.bind_vertex_array(Some(self.vao));
+            self.gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
 
-                let byte_len = self.bg_instances.len() * std::mem::size_of::<QuadInstance>();
-                let raw_bytes = std::slice::from_raw_parts(
-                    self.bg_instances.as_ptr() as *const u8,
-                    byte_len,
-                );
-                self.gl
-                    .buffer_data_u8_slice(glow::ARRAY_BUFFER, raw_bytes, glow::STREAM_DRAW);
+            if self.pending_images.is_empty() && self.chrome_bg_instances.is_empty() {
+                self.bg_instances.extend_from_slice(&self.overlay_instances);
+                if !self.bg_instances.is_empty() {
+                    self.gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas_tex));
+                    let byte_len = self.bg_instances.len() * std::mem::size_of::<QuadInstance>();
+                    let raw_bytes = std::slice::from_raw_parts(
+                        self.bg_instances.as_ptr() as *const u8,
+                        byte_len,
+                    );
+                    self.gl
+                        .buffer_data_u8_slice(glow::ARRAY_BUFFER, raw_bytes, glow::STREAM_DRAW);
+                    self.gl
+                        .draw_arrays_instanced(glow::TRIANGLES, 0, 6, self.bg_instances.len() as i32);
+                }
+            } else {
+                if !self.bg_instances.is_empty() {
+                    self.gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas_tex));
+                    let byte_len = self.bg_instances.len() * std::mem::size_of::<QuadInstance>();
+                    let raw_bytes = std::slice::from_raw_parts(
+                        self.bg_instances.as_ptr() as *const u8,
+                        byte_len,
+                    );
+                    self.gl
+                        .buffer_data_u8_slice(glow::ARRAY_BUFFER, raw_bytes, glow::STREAM_DRAW);
+                    self.gl
+                        .draw_arrays_instanced(glow::TRIANGLES, 0, 6, self.bg_instances.len() as i32);
+                }
 
-                self.gl
-                    .draw_arrays_instanced(glow::TRIANGLES, 0, 6, self.bg_instances.len() as i32);
+                for &(tex, ref quad) in &self.pending_images {
+                    self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                    let raw_bytes = std::slice::from_raw_parts(
+                        (quad as *const QuadInstance) as *const u8,
+                        std::mem::size_of::<QuadInstance>(),
+                    );
+                    self.gl
+                        .buffer_data_u8_slice(glow::ARRAY_BUFFER, raw_bytes, glow::STREAM_DRAW);
+                    self.gl.draw_arrays_instanced(glow::TRIANGLES, 0, 6, 1);
+                }
+
+                if !self.chrome_bg_instances.is_empty() {
+                    // Exact premultiplied overwrite so menu/tab bars match bar_alpha without double-blending
+                    self.gl.blend_func(glow::ONE, glow::ZERO);
+                    self.gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas_tex));
+                    let byte_len =
+                        self.chrome_bg_instances.len() * std::mem::size_of::<QuadInstance>();
+                    let raw_bytes = std::slice::from_raw_parts(
+                        self.chrome_bg_instances.as_ptr() as *const u8,
+                        byte_len,
+                    );
+                    self.gl
+                        .buffer_data_u8_slice(glow::ARRAY_BUFFER, raw_bytes, glow::STREAM_DRAW);
+                    self.gl.draw_arrays_instanced(
+                        glow::TRIANGLES,
+                        0,
+                        6,
+                        self.chrome_bg_instances.len() as i32,
+                    );
+                    self.gl.blend_func_separate(
+                        glow::SRC_ALPHA,
+                        glow::ONE_MINUS_SRC_ALPHA,
+                        glow::ONE,
+                        glow::ONE_MINUS_SRC_ALPHA,
+                    );
+                }
+
+                if !self.overlay_instances.is_empty() {
+                    self.gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas_tex));
+                    let byte_len =
+                        self.overlay_instances.len() * std::mem::size_of::<QuadInstance>();
+                    let raw_bytes = std::slice::from_raw_parts(
+                        self.overlay_instances.as_ptr() as *const u8,
+                        byte_len,
+                    );
+                    self.gl
+                        .buffer_data_u8_slice(glow::ARRAY_BUFFER, raw_bytes, glow::STREAM_DRAW);
+                    self.gl.draw_arrays_instanced(
+                        glow::TRIANGLES,
+                        0,
+                        6,
+                        self.overlay_instances.len() as i32,
+                    );
+                }
             }
         }
 
@@ -1452,6 +1959,9 @@ impl Renderer for GpuRenderer {
 impl Drop for GpuRenderer {
     fn drop(&mut self) {
         unsafe {
+            for tex in self.image_textures.values().copied() {
+                self.gl.delete_texture(tex);
+            }
             self.gl.delete_texture(self.atlas_tex);
             self.gl.delete_buffer(self.instance_vbo);
             self.gl.delete_vertex_array(self.vao);

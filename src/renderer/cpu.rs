@@ -5,12 +5,13 @@ use softbuffer::{Context, Surface};
 use winit::window::Window;
 
 use crate::menu::{MenuEntry, MenuRenderData};
+use crate::palette_cmd::CommandPaletteRenderData;
 use crate::preferences::PreferencesRenderData;
 use crate::renderer::font::FontAtlas;
 use crate::renderer::{
-    match_highlight_at, mix_rgb, rasterize_curly_mask, PaneRenderView, RenderFrame, Renderer,
-    RendererOptions, SearchOverlay, TabBarItem, SEARCH_CURRENT_BG, SEARCH_CURRENT_FG,
-    SEARCH_MATCH_BG,
+    is_ligature_char, match_highlight_at, mix_rgb, rasterize_curly_mask, ConfirmDialogRenderData,
+    PaneRenderView, RenameTabRenderData, RenderFrame, Renderer, RendererOptions, SearchOverlay,
+    TabBarItem, SEARCH_CURRENT_BG, SEARCH_CURRENT_FG, SEARCH_MATCH_BG,
 };
 use crate::terminal::cell::{CellFlags, Color, CursorShape, Rgb, UnderlineStyle};
 use crate::terminal::palette::Palette;
@@ -222,6 +223,7 @@ impl SoftbufferRenderer {
                 }
             }
 
+            let mut skip_ligature_until = 0usize;
             for col in 0..term.cols() {
                 let cell_x = rect.x + padding_x + (col as u32) * cell_w;
                 if cell_x >= clip_right {
@@ -289,10 +291,60 @@ impl SoftbufferRenderer {
                     Self::fill_rect(buffer, fb_w, fb_h, cell_x, cell_y, draw_w, draw_h, bg_u32);
                 }
 
-                if cell.ch != ' ' && !cell.flags.contains(CellFlags::HIDDEN) {
+                if col >= skip_ligature_until && cell.ch != ' ' && !cell.flags.contains(CellFlags::HIDDEN) {
                     let bold = cell.flags.contains(CellFlags::BOLD);
                     let italic = cell.flags.contains(CellFlags::ITALIC);
-                    let glyph = font.rasterize(cell.ch, bold, italic);
+                    let cluster_text: Option<String> = if cell.extra_id > 0 {
+                        term.cell_grapheme(cell.extra_id).map(str::to_string)
+                    } else if pane.ligatures_enabled
+                        && is_ligature_char(cell.ch)
+                        && !is_cursor
+                        && !is_selected
+                        && search_hit.is_none()
+                    {
+                        let mut run = String::with_capacity(4);
+                        run.push(cell.ch);
+                        let mut next_col = col + 1;
+                        while next_col < term.cols() && run.len() < 4 {
+                            let nc = term.visible_cell(row, next_col);
+                            if nc.extra_id == 0
+                                && is_ligature_char(nc.ch)
+                                && nc.fg == cell.fg
+                                && nc.bg == cell.bg
+                                && nc.flags == cell.flags
+                                && nc.link_id == cell.link_id
+                                && !(show_cursor && row == cursor.row && next_col == cursor.col)
+                                && !term.is_visible_cell_selected(row, next_col)
+                                && match_highlight_at(
+                                    term,
+                                    row,
+                                    next_col,
+                                    pane.search_matches,
+                                    pane.current_match,
+                                )
+                                .is_none()
+                            {
+                                run.push(nc.ch);
+                                next_col += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if run.len() >= 2 {
+                            skip_ligature_until = col + run.len();
+                            Some(run)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    let glyph = if let Some(ref txt) = cluster_text {
+                        font.rasterize_str(txt, bold, italic)
+                    } else {
+                        font.rasterize(cell.ch, bold, italic)
+                    };
 
                     let gx0 = cell_x as i32 + glyph.left;
                     let gy0 = cell_y as i32 + baseline - glyph.top;
@@ -464,6 +516,50 @@ impl SoftbufferRenderer {
             }
         }
 
+        // Kitty Graphics Protocol inline images
+        if !term.modes.alternate_screen {
+            let vis_start = term.scrollback_len().saturating_sub(term.scroll_offset());
+            let vis_end = vis_start + term.rows();
+            for p in term.image_placements() {
+                if p.abs_row + p.rows <= vis_start || p.abs_row >= vis_end {
+                    continue;
+                }
+                let full_x = rect.x + padding_x + (p.col as u32) * cell_w;
+                let full_w = ((p.cols as u32) * cell_w).max(1);
+                let full_h = ((p.rows as u32) * cell_h).max(1);
+                let row_delta = p.abs_row as i64 - vis_start as i64;
+                let full_y = (rect.y + padding_y) as i64 + row_delta * cell_h as i64;
+
+                let draw_x0 = full_x.max(rect.x);
+                let draw_x1 = (full_x + full_w).min(clip_right);
+                let draw_y0 = full_y.max(rect.y as i64) as u32;
+                let draw_y1 = (full_y + full_h as i64).min(clip_bottom as i64).max(0) as u32;
+                if draw_x1 <= draw_x0 || draw_y1 <= draw_y0 || p.pixel_w == 0 || p.pixel_h == 0 {
+                    continue;
+                }
+
+                for py in draw_y0..draw_y1 {
+                    let sy = (((py as i64 - full_y) as u64 * p.pixel_h as u64) / full_h as u64)
+                        .min((p.pixel_h - 1) as u64) as usize;
+                    let row_off = (py * fb_w) as usize;
+                    let src_row = sy * p.pixel_w as usize * 4;
+                    for px in draw_x0..draw_x1 {
+                        let sx = (((px - full_x) as u64 * p.pixel_w as u64) / full_w as u64)
+                            .min((p.pixel_w - 1) as u64) as usize;
+                        let sp = src_row + sx * 4;
+                        if sp + 3 < p.rgba.len() {
+                            let alpha = p.rgba[sp + 3];
+                            if alpha > 0 {
+                                let col_rgb = Rgb::new(p.rgba[sp], p.rgba[sp + 1], p.rgba[sp + 2]);
+                                let idx = row_off + px as usize;
+                                buffer[idx] = Self::blend_pixel(buffer[idx], col_rgb, alpha);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Inline IME preedit composition overlay anchored at the active cursor
         if pane.focused && pane.window_focused && term.scroll_offset() == 0 {
             if let Some(preedit) = pane.ime_preedit.filter(|s| !s.is_empty()) {
@@ -589,12 +685,27 @@ impl SoftbufferRenderer {
             } else {
                 Self::dim_rgb(palette.default_fg)
             };
+            let mut text_x = x0 + 6;
+            if !tab.active && tab.has_activity && w > 18 {
+                let dot_y = y_offset + bar_h.saturating_sub(6) / 2;
+                Self::fill_rect(
+                    buffer,
+                    fb_w,
+                    fb_h,
+                    x0 + 6,
+                    dot_y,
+                    5,
+                    5,
+                    palette.cursor.to_u32(),
+                );
+                text_x = x0 + 13;
+            }
             Self::draw_text_line(
                 font,
                 buffer,
                 fb_w,
                 fb_h,
-                x0 + 6,
+                text_x,
                 text_y,
                 x0 + w.saturating_sub(6),
                 &label,
@@ -991,6 +1102,225 @@ impl SoftbufferRenderer {
             false,
         );
     }
+
+    fn render_command_palette(
+        font: &mut FontAtlas,
+        buffer: &mut [u32],
+        fb_w: u32,
+        fb_h: u32,
+        pal: &CommandPaletteRenderData,
+        palette: &Palette,
+    ) {
+        let (cell_w, cell_h) = font.cell_size();
+        let panel_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.09);
+        let input_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.16);
+        let sel_bg = mix_rgb(palette.default_bg, palette.cursor, 0.34);
+        let hov_bg = mix_rgb(palette.default_bg, palette.cursor, 0.18);
+        let border = palette.cursor;
+        let r = pal.rect;
+
+        Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y, r.w, r.h, panel_bg.to_u32());
+        Self::draw_text_line(
+            font,
+            buffer,
+            fb_w,
+            fb_h,
+            r.x + 12,
+            r.y + 5,
+            r.x + r.w.saturating_sub(12),
+            pal.title,
+            palette.cursor,
+            true,
+        );
+
+        let ir = pal.input_rect;
+        Self::fill_rect(buffer, fb_w, fb_h, ir.x, ir.y, ir.w, ir.h, input_bg.to_u32());
+        let prompt_line = format!("> {}_", pal.query);
+        Self::draw_text_line(
+            font,
+            buffer,
+            fb_w,
+            fb_h,
+            ir.x + 8,
+            ir.y + ir.h.saturating_sub(cell_h) / 2,
+            ir.x + ir.w.saturating_sub(8),
+            &prompt_line,
+            palette.default_fg,
+            false,
+        );
+
+        for row in &pal.rows {
+            if row.selected {
+                Self::fill_rect(buffer, fb_w, fb_h, row.rect.x, row.rect.y, row.rect.w, row.rect.h, sel_bg.to_u32());
+            } else if row.hovered {
+                Self::fill_rect(buffer, fb_w, fb_h, row.rect.x, row.rect.y, row.rect.w, row.rect.h, hov_bg.to_u32());
+            }
+            let ty = row.rect.y + row.rect.h.saturating_sub(cell_h) / 2;
+            let sc_w = row.shortcut.chars().count() as u32 * cell_w;
+            let sc_x = row.rect.x + row.rect.w.saturating_sub(sc_w + 10);
+            Self::draw_text_line(
+                font,
+                buffer,
+                fb_w,
+                fb_h,
+                row.rect.x + 10,
+                ty,
+                sc_x.saturating_sub(8),
+                &row.label,
+                palette.default_fg,
+                row.selected,
+            );
+            if !row.shortcut.is_empty() {
+                Self::draw_text_line(
+                    font,
+                    buffer,
+                    fb_w,
+                    fb_h,
+                    sc_x,
+                    ty,
+                    row.rect.x + row.rect.w.saturating_sub(6),
+                    row.shortcut,
+                    Self::dim_rgb(palette.default_fg),
+                    false,
+                );
+            }
+        }
+
+        Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y, r.w, 1, border.to_u32());
+        Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y + r.h.saturating_sub(1), r.w, 1, border.to_u32());
+        Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y, 1, r.h, border.to_u32());
+        Self::fill_rect(buffer, fb_w, fb_h, r.x + r.w.saturating_sub(1), r.y, 1, r.h, border.to_u32());
+    }
+
+    fn render_confirm_dialog(
+        font: &mut FontAtlas,
+        buffer: &mut [u32],
+        fb_w: u32,
+        fb_h: u32,
+        dlg: &ConfirmDialogRenderData,
+        palette: &Palette,
+    ) {
+        let (cell_w, cell_h) = font.cell_size();
+        let panel_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.10);
+        let btn_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.16);
+        let border = palette.cursor;
+        let r = dlg.rect;
+
+        Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y, r.w, r.h, panel_bg.to_u32());
+        Self::draw_text_line(
+            font,
+            buffer,
+            fb_w,
+            fb_h,
+            r.x + 14,
+            r.y + 10,
+            r.x + r.w.saturating_sub(14),
+            dlg.title,
+            palette.cursor,
+            true,
+        );
+
+        let body_y = r.y + cell_h + 22;
+        Self::draw_text_line(
+            font,
+            buffer,
+            fb_w,
+            fb_h,
+            r.x + 14,
+            body_y,
+            r.x + r.w.saturating_sub(14),
+            &dlg.body,
+            palette.default_fg,
+            false,
+        );
+
+        let allow_bg = if dlg.allow_hovered {
+            palette.cursor
+        } else {
+            mix_rgb(palette.default_bg, palette.cursor, 0.35)
+        };
+        let allow_fg = if dlg.allow_hovered {
+            palette.default_bg
+        } else {
+            palette.default_fg
+        };
+        Self::fill_rect(buffer, fb_w, fb_h, dlg.allow_btn.x, dlg.allow_btn.y, dlg.allow_btn.w, dlg.allow_btn.h, allow_bg.to_u32());
+        let aw = dlg.allow_label.chars().count() as u32 * cell_w;
+        Self::draw_text_line(
+            font,
+            buffer,
+            fb_w,
+            fb_h,
+            dlg.allow_btn.x + dlg.allow_btn.w.saturating_sub(aw) / 2,
+            dlg.allow_btn.y + dlg.allow_btn.h.saturating_sub(cell_h) / 2,
+            dlg.allow_btn.x + dlg.allow_btn.w,
+            dlg.allow_label,
+            allow_fg,
+            true,
+        );
+
+        let deny_bg = if dlg.deny_hovered {
+            mix_rgb(palette.default_bg, palette.ansi[1], 0.45)
+        } else {
+            btn_bg
+        };
+        Self::fill_rect(buffer, fb_w, fb_h, dlg.deny_btn.x, dlg.deny_btn.y, dlg.deny_btn.w, dlg.deny_btn.h, deny_bg.to_u32());
+        let dw = dlg.deny_label.chars().count() as u32 * cell_w;
+        Self::draw_text_line(
+            font,
+            buffer,
+            fb_w,
+            fb_h,
+            dlg.deny_btn.x + dlg.deny_btn.w.saturating_sub(dw) / 2,
+            dlg.deny_btn.y + dlg.deny_btn.h.saturating_sub(cell_h) / 2,
+            dlg.deny_btn.x + dlg.deny_btn.w,
+            dlg.deny_label,
+            palette.default_fg,
+            false,
+        );
+
+        Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y, r.w, 1, border.to_u32());
+        Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y + r.h.saturating_sub(1), r.w, 1, border.to_u32());
+        Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y, 1, r.h, border.to_u32());
+        Self::fill_rect(buffer, fb_w, fb_h, r.x + r.w.saturating_sub(1), r.y, 1, r.h, border.to_u32());
+    }
+
+    fn render_rename_tab(
+        font: &mut FontAtlas,
+        buffer: &mut [u32],
+        fb_w: u32,
+        fb_h: u32,
+        rename: &RenameTabRenderData<'_>,
+        palette: &Palette,
+    ) {
+        let (_, cell_h) = font.cell_size();
+        let bar_h = cell_h + 14;
+        let bar_w = fb_w.min(440);
+        let x0 = fb_w.saturating_sub(bar_w) / 2;
+        let y0 = 42.min(fb_h.saturating_sub(bar_h));
+
+        let bg = mix_rgb(palette.default_bg, palette.default_fg, 0.12);
+        let border = palette.cursor;
+        Self::fill_rect(buffer, fb_w, fb_h, x0, y0, bar_w, bar_h, bg.to_u32());
+        Self::fill_rect(buffer, fb_w, fb_h, x0, y0, bar_w, 1, border.to_u32());
+        Self::fill_rect(buffer, fb_w, fb_h, x0, y0 + bar_h - 1, bar_w, 1, border.to_u32());
+        Self::fill_rect(buffer, fb_w, fb_h, x0, y0, 1, bar_h, border.to_u32());
+        Self::fill_rect(buffer, fb_w, fb_h, x0 + bar_w - 1, y0, 1, bar_h, border.to_u32());
+
+        let text = format!("{}: {}_", rename.prompt, rename.value);
+        Self::draw_text_line(
+            font,
+            buffer,
+            fb_w,
+            fb_h,
+            x0 + 10,
+            y0 + bar_h.saturating_sub(cell_h) / 2,
+            x0 + bar_w.saturating_sub(10),
+            &text,
+            palette.default_fg,
+            false,
+        );
+    }
 }
 
 impl Renderer for SoftbufferRenderer {
@@ -1110,6 +1440,18 @@ impl Renderer for SoftbufferRenderer {
 
         if let Some(prefs) = frame.preferences {
             Self::render_preferences(&mut self.font, &mut buffer, fb_w, fb_h, prefs, frame.palette);
+        }
+
+        if let Some(pal) = frame.command_palette {
+            Self::render_command_palette(&mut self.font, &mut buffer, fb_w, fb_h, pal, frame.palette);
+        }
+
+        if let Some(ref rename) = frame.rename_tab {
+            Self::render_rename_tab(&mut self.font, &mut buffer, fb_w, fb_h, rename, frame.palette);
+        }
+
+        if let Some(dlg) = frame.confirm_dialog {
+            Self::render_confirm_dialog(&mut self.font, &mut buffer, fb_w, fb_h, dlg, frame.palette);
         }
 
         buffer

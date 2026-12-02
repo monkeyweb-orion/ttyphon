@@ -6,9 +6,10 @@ use crate::renderer::rasterize_curly_mask;
 pub const ATLAS_SIZE: u32 = 2048;
 const GLYPH_PAD: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum AtlasKey {
     Glyph { ch: char, bold: bool, italic: bool },
+    Cluster { text: String, bold: bool, italic: bool },
     Curly { width: u32, height: u32 },
 }
 
@@ -162,6 +163,34 @@ impl GlyphAtlasPacker {
         }
 
         let glyph = font.rasterize(ch, bold, italic);
+        let gw = glyph.width as u32;
+        let gh = glyph.height as u32;
+        let left = glyph.left;
+        let top = glyph.top;
+        let is_color = glyph.is_color;
+        let rgba_pixels = glyph.rgba.clone();
+
+        self.pack_rgba(key, gw, gh, left, top, is_color, rgba_pixels)
+    }
+
+    /// Looks up or packs a shaped grapheme cluster or ligature run into the GPU atlas.
+    pub fn get_or_pack_str(
+        &mut self,
+        font: &mut FontAtlas,
+        text: &str,
+        bold: bool,
+        italic: bool,
+    ) -> (AtlasEntry, Option<PendingUpload>) {
+        let key = AtlasKey::Cluster {
+            text: text.to_string(),
+            bold,
+            italic,
+        };
+        if let Some(&entry) = self.entries.get(&key) {
+            return (entry, None);
+        }
+
+        let glyph = font.rasterize_str(text, bold, italic);
         let gw = glyph.width as u32;
         let gh = glyph.height as u32;
         let left = glyph.left;

@@ -103,61 +103,68 @@ pub fn handle_mcp_message(req: &Value, explicit_socket: Option<&PathBuf>) -> Opt
     }
 }
 
+fn empty_req(method: &str) -> IpcRequest {
+    IpcRequest {
+        method: method.to_string(),
+        pane_id: None,
+        text: None,
+        lines: None,
+        execute: None,
+        direction: None,
+        title: None,
+        body: None,
+        limit: None,
+        timeout_ms: None,
+    }
+}
+
 fn dispatch_tool(name: &str, args: &Value, explicit_socket: Option<&PathBuf>) -> Value {
     let ipc_req = match name {
-        "ttyphon_list_panes" => IpcRequest {
-            method: "list_panes".to_string(),
-            pane_id: None,
-            text: None,
-            lines: None,
-            execute: None,
-            direction: None,
-            title: None,
-            body: None,
-        },
-        "ttyphon_read_screen" => IpcRequest {
-            method: "read_screen".to_string(),
-            pane_id: args.get("pane_id").and_then(|v| v.as_u64()),
-            text: None,
-            lines: None,
-            execute: None,
-            direction: None,
-            title: None,
-            body: None,
-        },
-        "ttyphon_read_scrollback" => IpcRequest {
-            method: "read_scrollback".to_string(),
-            pane_id: args.get("pane_id").and_then(|v| v.as_u64()),
-            text: None,
-            lines: args
-                .get("lines")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize),
-            execute: None,
-            direction: None,
-            title: None,
-            body: None,
-        },
-        "ttyphon_last_command" => IpcRequest {
-            method: "last_command".to_string(),
-            pane_id: args.get("pane_id").and_then(|v| v.as_u64()),
-            text: None,
-            lines: None,
-            execute: None,
-            direction: None,
-            title: None,
-            body: None,
-        },
-        "ttyphon_send_text" => IpcRequest {
-            method: "send_text".to_string(),
-            pane_id: args.get("pane_id").and_then(|v| v.as_u64()),
-            text: args.get("text").and_then(|v| v.as_str()).map(str::to_string),
-            lines: None,
-            execute: args.get("execute").and_then(|v| v.as_bool()),
-            direction: None,
-            title: None,
-            body: None,
-        },
+        "ttyphon_list_panes" => empty_req("list_panes"),
+        "ttyphon_read_screen" => {
+            let mut r = empty_req("read_screen");
+            r.pane_id = args.get("pane_id").and_then(|v| v.as_u64());
+            r
+        }
+        "ttyphon_read_scrollback" => {
+            let mut r = empty_req("read_scrollback");
+            r.pane_id = args.get("pane_id").and_then(|v| v.as_u64());
+            r.lines = args.get("lines").and_then(|v| v.as_u64()).map(|n| n as usize);
+            r
+        }
+        "ttyphon_last_command" => {
+            let mut r = empty_req("last_command");
+            r.pane_id = args.get("pane_id").and_then(|v| v.as_u64());
+            r
+        }
+        "ttyphon_list_commands" => {
+            let mut r = empty_req("list_commands");
+            r.pane_id = args.get("pane_id").and_then(|v| v.as_u64());
+            r.limit = args.get("limit").and_then(|v| v.as_u64()).map(|n| n as usize);
+            r
+        }
+        "ttyphon_send_text" => {
+            let mut r = empty_req("send_text");
+            r.pane_id = args.get("pane_id").and_then(|v| v.as_u64());
+            r.text = args.get("text").and_then(|v| v.as_str()).map(str::to_string);
+            r.execute = args.get("execute").and_then(|v| v.as_bool());
+            r
+        }
+        "ttyphon_new_tab" => empty_req("new_tab"),
+        "ttyphon_split_pane" => {
+            let mut r = empty_req("split_pane");
+            r.direction = args
+                .get("direction")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            r
+        }
+        "ttyphon_wait_command" => {
+            let mut r = empty_req("wait_command");
+            r.pane_id = args.get("pane_id").and_then(|v| v.as_u64());
+            r.timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64());
+            r
+        }
         _ => {
             return json!({
                 "content": [{ "type": "text", "text": format!("Unknown tool: {name}") }],
@@ -242,16 +249,56 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "ttyphon_send_text",
-            "description": "Insert text into the terminal pane prompt for the user to review. Setting execute=true only sends Enter if [ipc] allow_execute = true in ttyphon.toml.",
+            "name": "ttyphon_list_commands",
+            "description": "List the last N semantic command blocks (command, output, exit_code, cwd) captured via OSC 133 shell integration.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "pane_id": { "type": "integer", "description": "Optional pane ID (defaults to active pane)" },
-                    "text": { "type": "string", "description": "Text to insert into the terminal" },
-                    "execute": { "type": "boolean", "description": "If true and allowed by user config, appends Enter to run the command" }
+                    "limit": { "type": "integer", "description": "Maximum number of recent commands to return (default: 10, max: 100)" }
+                }
+            }
+        },
+        {
+            "name": "ttyphon_send_text",
+            "description": "Insert text into the terminal pane prompt. When execute=true, either executes directly if [ipc] allow_execute = true, or prompts the user interactively inside ttyphon UI for one-time approval.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pane_id": { "type": "integer", "description": "Optional pane ID (defaults to active pane)" },
+                    "text": { "type": "string", "description": "Text or command to send to the pane" },
+                    "execute": { "type": "boolean", "description": "Whether to press Enter after inserting text (default: false)" }
                 },
                 "required": ["text"]
+            }
+        },
+        {
+            "name": "ttyphon_new_tab",
+            "description": "Open a new terminal tab in ttyphon (inheriting the active pane's working directory).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "ttyphon_split_pane",
+            "description": "Split the active terminal pane horizontally (side-by-side) or vertically (stacked).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "direction": { "type": "string", "enum": ["horizontal", "vertical"], "description": "Split direction (default: horizontal)" }
+                }
+            }
+        },
+        {
+            "name": "ttyphon_wait_command",
+            "description": "Wait until the next OSC 133;D command completion event on the pane and return its command snapshot (command, output, exit_code, cwd).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pane_id": { "type": "integer", "description": "Optional pane ID (defaults to active pane)" },
+                    "timeout_ms": { "type": "integer", "description": "Timeout in milliseconds (default: 30000, max: 120000)" }
+                }
             }
         }
     ])
@@ -264,13 +311,17 @@ mod tests {
     #[test]
     fn mcp_initialize_and_tools_list() {
         let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
-        let resp = handle_mcp_message(&init, None).expect("init response");
+        let resp = handle_mcp_message(&init, None).expect("init reply");
         assert_eq!(resp["result"]["serverInfo"]["name"], "ttyphon");
 
         let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
-        let list_resp = handle_mcp_message(&list, None).expect("tools/list response");
-        let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 5);
-        assert_eq!(tools[3]["name"], "ttyphon_last_command");
+        let resp = handle_mcp_message(&list, None).expect("tools/list reply");
+        let tools = resp["result"]["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 9);
+        assert!(tools.iter().any(|t| t["name"] == "ttyphon_last_command"));
+        assert!(tools.iter().any(|t| t["name"] == "ttyphon_list_commands"));
+        assert!(tools.iter().any(|t| t["name"] == "ttyphon_wait_command"));
+        assert!(tools.iter().any(|t| t["name"] == "ttyphon_new_tab"));
+        assert!(tools.iter().any(|t| t["name"] == "ttyphon_split_pane"));
     }
 }

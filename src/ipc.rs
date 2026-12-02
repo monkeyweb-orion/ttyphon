@@ -31,6 +31,10 @@ pub struct IpcRequest {
     pub title: Option<String>,
     #[serde(default)]
     pub body: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,12 +113,13 @@ impl IpcServer {
                     }
                     Ok(_) => match serde_json::from_str::<IpcRequest>(line.trim()) {
                         Ok(request) => {
+                            let wait_timeout = request_reply_timeout(&request);
                             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
                             if !on_request(IncomingIpc { request, reply_tx }) {
                                 break;
                             }
                             reply_rx
-                                .recv_timeout(Duration::from_secs(5))
+                                .recv_timeout(wait_timeout)
                                 .unwrap_or_else(|_| IpcResponse::err("IPC request timed out"))
                         }
                         Err(err) => IpcResponse::err(format!("Invalid JSON request: {err}")),
@@ -140,6 +145,17 @@ impl IpcServer {
 impl Drop for IpcServer {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+fn request_reply_timeout(req: &IpcRequest) -> Duration {
+    match req.method.as_str() {
+        "wait_command" => {
+            let ms = req.timeout_ms.unwrap_or(30_000).clamp(500, 120_000);
+            Duration::from_millis(ms + 2_000)
+        }
+        "send_text" if req.execute == Some(true) => Duration::from_secs(60),
+        _ => Duration::from_secs(5),
     }
 }
 
@@ -246,7 +262,8 @@ pub fn send_ipc_request(socket_path: &Path, request: &IpcRequest) -> Result<IpcR
 
     let mut stream = UnixStream::connect(socket_path)
         .map_err(|e| format!("Cannot connect to ttyphon socket {}: {e}", socket_path.display()))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let timeout = request_reply_timeout(request) + Duration::from_secs(5);
+    let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let payload = serde_json::to_string(request).map_err(|e| e.to_string())?;

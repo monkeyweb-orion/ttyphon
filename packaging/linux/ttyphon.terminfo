@@ -1,0 +1,17 @@
+# Terminfo description for ttyphon terminal emulator
+# Compile with: tic -x packaging/linux/ttyphon.terminfo
+ttyphon|ttyphon terminal emulator,
+    use=xterm-256color,
+    RGB,
+    Tc,
+    sitm=\E[3m,
+    ritm=\E[23m,
+    smxx=\E[9m,
+    rmxx=\E[29m,
+    Smulx=\E[4:%p1%dm,
+    Setulc=\E[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m,
+    ol=\E[59m,
+    Ss=\E[%p1%d q,
+    Se=\E[0 q,
+    Ms=\E]52;%p1%s;%p2%s\007,
+    Sync=\E[?2026%?%p1%{1}%-%tl%eh%;,

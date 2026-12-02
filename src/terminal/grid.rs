@@ -208,6 +208,7 @@ impl Terminal {
                             *r = r.saturating_sub(1);
                         }
                     }
+                    self.graphics.shift_on_scrollback_evict();
                 }
                 self.scrollback.push_back(removed);
                 if self.scroll_offset > 0 && self.scroll_offset < self.scrollback.len() {
@@ -303,6 +304,9 @@ impl Terminal {
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
         self.scroll_offset = 0;
+        self.graphics.clear();
+        self.graphemes.clear();
+        self.zwj_pending = false;
     }
 }
 

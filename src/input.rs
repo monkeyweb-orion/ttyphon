@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, HashMap};
+
 use winit::event::{KeyEvent, MouseButton};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
@@ -5,7 +7,7 @@ use crate::terminal::TerminalModes;
 use crate::workspace::{FocusDir, SplitDirection};
 
 /// Terminal-local shortcut or bytes to transmit to the PTY.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputAction {
     None,
     SendBytes(Vec<u8>),
@@ -29,19 +31,277 @@ pub enum InputAction {
     JumpPrevPrompt,
     JumpNextPrompt,
     ToggleSearch,
+    OpenCommandPalette,
+    RenameTab,
     CopyLastCommand,
     OpenPreferences,
 }
 
-/// Translates a winit keyboard press + active modifiers into either a local shortcut
-/// or the VT/ANSI byte sequence expected by Linux shells and terminal applications.
-pub fn translate_key(event: &KeyEvent, mods: ModifiersState, modes: TerminalModes) -> InputAction {
-    translate_key_parts(
-        &event.logical_key,
-        event.text.as_deref(),
-        mods,
-        modes,
-    )
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum BindKey {
+    Char(String),
+    Named(NamedKey),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct KeyCombo {
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    key: BindKey,
+}
+
+/// Configurable shortcut lookup table built from built-in defaults plus `[keybindings]` TOML overrides.
+#[derive(Debug, Clone)]
+pub struct KeyMap {
+    bindings: HashMap<KeyCombo, InputAction>,
+}
+
+impl Default for KeyMap {
+    fn default() -> Self {
+        Self::from_overrides(&BTreeMap::new())
+    }
+}
+
+impl KeyMap {
+    pub fn from_overrides(overrides: &BTreeMap<String, String>) -> Self {
+        let mut bindings = default_bindings();
+        for (combo_str, action_str) in overrides {
+            let Some(combo) = parse_key_combo(combo_str) else {
+                eprintln!("Warning: ignoring invalid keybinding '{combo_str}'");
+                continue;
+            };
+            let trimmed = action_str.trim().to_ascii_lowercase();
+            if trimmed == "none" || trimmed == "unbind" || trimmed.is_empty() {
+                bindings.remove(&combo);
+            } else if let Some(action) = parse_action_name(&trimmed) {
+                bindings.insert(combo, action);
+            } else {
+                eprintln!("Warning: unknown keybinding action '{action_str}' for '{combo_str}'");
+            }
+        }
+        Self { bindings }
+    }
+
+    pub(crate) fn lookup(&self, logical_key: &Key, mods: ModifiersState) -> Option<InputAction> {
+        let key = match logical_key {
+            Key::Character(s) => BindKey::Char(s.to_ascii_lowercase()),
+            Key::Named(n) => BindKey::Named(*n),
+            _ => return None,
+        };
+        let combo = KeyCombo {
+            ctrl: mods.control_key(),
+            shift: mods.shift_key(),
+            alt: mods.alt_key(),
+            key,
+        };
+        if let Some(action) = self.bindings.get(&combo) {
+            return Some(action.clone());
+        }
+        // Fallback: for characters like `+` where Shift may be reported alongside Ctrl+`+`
+        if combo.shift {
+            if let BindKey::Char(ref c) = combo.key {
+                if matches!(c.as_str(), "+" | "=" | "-" | "_" | ",") {
+                    let unshifted = KeyCombo {
+                        shift: false,
+                        ..combo
+                    };
+                    if let Some(action) = self.bindings.get(&unshifted) {
+                        return Some(action.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+fn default_bindings() -> HashMap<KeyCombo, InputAction> {
+    let entries: &[(&str, InputAction)] = &[
+        ("Ctrl+Shift+C", InputAction::Copy),
+        ("Ctrl+Shift+V", InputAction::Paste),
+        ("Ctrl+Shift+T", InputAction::NewTab),
+        ("Ctrl+Shift+W", InputAction::ClosePane),
+        ("Ctrl+Shift+D", InputAction::SplitPane(SplitDirection::Horizontal)),
+        ("Ctrl+Shift+E", InputAction::SplitPane(SplitDirection::Vertical)),
+        ("Ctrl+Shift+Z", InputAction::TogglePaneZoom),
+        ("Ctrl+Shift+F", InputAction::ToggleSearch),
+        ("Ctrl+Shift+P", InputAction::OpenCommandPalette),
+        ("Ctrl+Shift+R", InputAction::RenameTab),
+        ("Ctrl+Shift+G", InputAction::CopyLastCommand),
+        ("Ctrl+Shift+Tab", InputAction::PrevTab),
+        ("Ctrl+Shift+ArrowLeft", InputAction::FocusPane(FocusDir::Left)),
+        ("Ctrl+Shift+ArrowRight", InputAction::FocusPane(FocusDir::Right)),
+        ("Ctrl+Shift+ArrowUp", InputAction::FocusPane(FocusDir::Up)),
+        ("Ctrl+Shift+ArrowDown", InputAction::FocusPane(FocusDir::Down)),
+        ("Ctrl+Shift+PageUp", InputAction::JumpPrevPrompt),
+        ("Ctrl+Shift+PageDown", InputAction::JumpNextPrompt),
+        ("Ctrl+Alt+ArrowLeft", InputAction::ResizePane(FocusDir::Left)),
+        ("Ctrl+Alt+ArrowRight", InputAction::ResizePane(FocusDir::Right)),
+        ("Ctrl+Alt+ArrowUp", InputAction::ResizePane(FocusDir::Up)),
+        ("Ctrl+Alt+ArrowDown", InputAction::ResizePane(FocusDir::Down)),
+        ("Ctrl+Alt+0", InputAction::EqualizeSplits),
+        ("Ctrl+Tab", InputAction::NextTab),
+        ("Shift+Insert", InputAction::Paste),
+        ("Shift+PageUp", InputAction::ScrollUp(10)),
+        ("Shift+PageDown", InputAction::ScrollDown(10)),
+        ("Ctrl++", InputAction::ZoomIn),
+        ("Ctrl+=", InputAction::ZoomIn),
+        ("Ctrl+-", InputAction::ZoomOut),
+        ("Ctrl+0", InputAction::ZoomReset),
+        ("Ctrl+,", InputAction::OpenPreferences),
+        ("Alt+1", InputAction::SelectTab(0)),
+        ("Alt+2", InputAction::SelectTab(1)),
+        ("Alt+3", InputAction::SelectTab(2)),
+        ("Alt+4", InputAction::SelectTab(3)),
+        ("Alt+5", InputAction::SelectTab(4)),
+        ("Alt+6", InputAction::SelectTab(5)),
+        ("Alt+7", InputAction::SelectTab(6)),
+        ("Alt+8", InputAction::SelectTab(7)),
+        ("Alt+9", InputAction::SelectTab(8)),
+    ];
+
+    let mut map = HashMap::with_capacity(entries.len());
+    for (spec, act) in entries {
+        if let Some(combo) = parse_key_combo(spec) {
+            map.insert(combo, act.clone());
+        }
+    }
+    map
+}
+
+fn parse_key_combo(spec: &str) -> Option<KeyCombo> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Handle trailing `+` as literal Plus key (e.g. "Ctrl++" or "Ctrl+Shift++")
+    let (prefix, explicit_plus) = if let Some(rest) = trimmed.strip_suffix("++") {
+        (rest, true)
+    } else if trimmed == "+" {
+        ("", true)
+    } else {
+        (trimmed, false)
+    };
+
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
+    let mut key_token: Option<String> = if explicit_plus {
+        Some("+".to_string())
+    } else {
+        None
+    };
+
+    for part in prefix.split('+').filter(|p| !p.is_empty()) {
+        let lower = part.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "shift" => shift = true,
+            "alt" | "meta" => alt = true,
+            _ => key_token = Some(lower),
+        }
+    }
+
+    let token = key_token?;
+    let key = match token.as_str() {
+        "tab" => BindKey::Named(NamedKey::Tab),
+        "enter" | "return" => BindKey::Named(NamedKey::Enter),
+        "escape" | "esc" => BindKey::Named(NamedKey::Escape),
+        "backspace" => BindKey::Named(NamedKey::Backspace),
+        "space" => BindKey::Named(NamedKey::Space),
+        "insert" | "ins" => BindKey::Named(NamedKey::Insert),
+        "delete" | "del" => BindKey::Named(NamedKey::Delete),
+        "home" => BindKey::Named(NamedKey::Home),
+        "end" => BindKey::Named(NamedKey::End),
+        "pageup" | "pgup" => BindKey::Named(NamedKey::PageUp),
+        "pagedown" | "pgdn" => BindKey::Named(NamedKey::PageDown),
+        "arrowleft" | "left" => BindKey::Named(NamedKey::ArrowLeft),
+        "arrowright" | "right" => BindKey::Named(NamedKey::ArrowRight),
+        "arrowup" | "up" => BindKey::Named(NamedKey::ArrowUp),
+        "arrowdown" | "down" => BindKey::Named(NamedKey::ArrowDown),
+        "plus" => BindKey::Char("+".to_string()),
+        "minus" => BindKey::Char("-".to_string()),
+        "comma" => BindKey::Char(",".to_string()),
+        "f1" => BindKey::Named(NamedKey::F1),
+        "f2" => BindKey::Named(NamedKey::F2),
+        "f3" => BindKey::Named(NamedKey::F3),
+        "f4" => BindKey::Named(NamedKey::F4),
+        "f5" => BindKey::Named(NamedKey::F5),
+        "f6" => BindKey::Named(NamedKey::F6),
+        "f7" => BindKey::Named(NamedKey::F7),
+        "f8" => BindKey::Named(NamedKey::F8),
+        "f9" => BindKey::Named(NamedKey::F9),
+        "f10" => BindKey::Named(NamedKey::F10),
+        "f11" => BindKey::Named(NamedKey::F11),
+        "f12" => BindKey::Named(NamedKey::F12),
+        other if other.chars().count() == 1 => BindKey::Char(other.to_string()),
+        _ => return None,
+    };
+
+    Some(KeyCombo {
+        ctrl,
+        shift,
+        alt,
+        key,
+    })
+}
+
+fn parse_action_name(name: &str) -> Option<InputAction> {
+    match name {
+        "copy" => Some(InputAction::Copy),
+        "paste" => Some(InputAction::Paste),
+        "new_tab" => Some(InputAction::NewTab),
+        "close_pane" => Some(InputAction::ClosePane),
+        "next_tab" => Some(InputAction::NextTab),
+        "prev_tab" => Some(InputAction::PrevTab),
+        "split_horizontal" => Some(InputAction::SplitPane(SplitDirection::Horizontal)),
+        "split_vertical" => Some(InputAction::SplitPane(SplitDirection::Vertical)),
+        "focus_left" => Some(InputAction::FocusPane(FocusDir::Left)),
+        "focus_right" => Some(InputAction::FocusPane(FocusDir::Right)),
+        "focus_up" => Some(InputAction::FocusPane(FocusDir::Up)),
+        "focus_down" => Some(InputAction::FocusPane(FocusDir::Down)),
+        "resize_left" => Some(InputAction::ResizePane(FocusDir::Left)),
+        "resize_right" => Some(InputAction::ResizePane(FocusDir::Right)),
+        "resize_up" => Some(InputAction::ResizePane(FocusDir::Up)),
+        "resize_down" => Some(InputAction::ResizePane(FocusDir::Down)),
+        "equalize_splits" => Some(InputAction::EqualizeSplits),
+        "toggle_pane_zoom" => Some(InputAction::TogglePaneZoom),
+        "jump_prev_prompt" => Some(InputAction::JumpPrevPrompt),
+        "jump_next_prompt" => Some(InputAction::JumpNextPrompt),
+        "toggle_search" => Some(InputAction::ToggleSearch),
+        "command_palette" => Some(InputAction::OpenCommandPalette),
+        "rename_tab" => Some(InputAction::RenameTab),
+        "copy_last_command" => Some(InputAction::CopyLastCommand),
+        "open_preferences" => Some(InputAction::OpenPreferences),
+        "scroll_up" => Some(InputAction::ScrollUp(10)),
+        "scroll_down" => Some(InputAction::ScrollDown(10)),
+        "zoom_in" => Some(InputAction::ZoomIn),
+        "zoom_out" => Some(InputAction::ZoomOut),
+        "zoom_reset" => Some(InputAction::ZoomReset),
+        _ => {
+            if let Some(num) = name.strip_prefix("select_tab_") {
+                if let Ok(idx) = num.parse::<usize>() {
+                    if (1..=9).contains(&idx) {
+                        return Some(InputAction::SelectTab(idx - 1));
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Translates a winit keyboard press + active modifiers using a configurable `KeyMap`
+/// into either a local shortcut or the VT/ANSI byte sequence expected by Linux shells.
+pub fn translate_key(
+    event: &KeyEvent,
+    mods: ModifiersState,
+    modes: TerminalModes,
+    keymap: &KeyMap,
+) -> InputAction {
+    translate_key_parts(&event.logical_key, event.text.as_deref(), mods, modes, keymap)
 }
 
 pub(crate) fn translate_key_parts(
@@ -49,86 +309,15 @@ pub(crate) fn translate_key_parts(
     event_text: Option<&str>,
     mods: ModifiersState,
     modes: TerminalModes,
+    keymap: &KeyMap,
 ) -> InputAction {
+    if let Some(action) = keymap.lookup(logical_key, mods) {
+        return action;
+    }
+
     let ctrl = mods.control_key();
     let alt = mods.alt_key();
     let shift = mods.shift_key();
-
-    // Ctrl+Shift shortcuts (clipboard, tabs, splits, zoom, search, pane focus, prompt nav)
-    if ctrl && shift && !alt {
-        match logical_key {
-            Key::Character(s) => match s.to_ascii_lowercase().as_str() {
-                "c" => return InputAction::Copy,
-                "v" => return InputAction::Paste,
-                "t" => return InputAction::NewTab,
-                "w" => return InputAction::ClosePane,
-                "d" => return InputAction::SplitPane(SplitDirection::Horizontal),
-                "e" => return InputAction::SplitPane(SplitDirection::Vertical),
-                "z" => return InputAction::TogglePaneZoom,
-                "f" => return InputAction::ToggleSearch,
-                "g" => return InputAction::CopyLastCommand,
-                _ => {}
-            },
-            Key::Named(NamedKey::Tab) => return InputAction::PrevTab,
-            Key::Named(NamedKey::ArrowLeft) => return InputAction::FocusPane(FocusDir::Left),
-            Key::Named(NamedKey::ArrowRight) => return InputAction::FocusPane(FocusDir::Right),
-            Key::Named(NamedKey::ArrowUp) => return InputAction::FocusPane(FocusDir::Up),
-            Key::Named(NamedKey::ArrowDown) => return InputAction::FocusPane(FocusDir::Down),
-            Key::Named(NamedKey::PageUp) => return InputAction::JumpPrevPrompt,
-            Key::Named(NamedKey::PageDown) => return InputAction::JumpNextPrompt,
-            _ => {}
-        }
-    }
-
-    // Ctrl+Alt shortcuts (split resize & equalize)
-    if ctrl && alt && !shift {
-        match logical_key {
-            Key::Named(NamedKey::ArrowLeft) => return InputAction::ResizePane(FocusDir::Left),
-            Key::Named(NamedKey::ArrowRight) => return InputAction::ResizePane(FocusDir::Right),
-            Key::Named(NamedKey::ArrowUp) => return InputAction::ResizePane(FocusDir::Up),
-            Key::Named(NamedKey::ArrowDown) => return InputAction::ResizePane(FocusDir::Down),
-            Key::Character(s) if s == "0" => return InputAction::EqualizeSplits,
-            _ => {}
-        }
-    }
-
-    // Ctrl+Tab -> Next tab
-    if ctrl && !shift && !alt && matches!(logical_key, Key::Named(NamedKey::Tab)) {
-        return InputAction::NextTab;
-    }
-
-    // Alt+1..9 -> Direct tab selection (falls back to shell if only 1 tab is open)
-    if alt && !ctrl && !shift {
-        if let Key::Character(ref s) = logical_key {
-            if let Some(ch) = s.chars().next() {
-                if ('1'..='9').contains(&ch) && s.len() == 1 {
-                    return InputAction::SelectTab((ch as usize) - ('1' as usize));
-                }
-            }
-        }
-    }
-
-    if shift && !ctrl && !alt {
-        match logical_key {
-            Key::Named(NamedKey::Insert) => return InputAction::Paste,
-            Key::Named(NamedKey::PageUp) => return InputAction::ScrollUp(10),
-            Key::Named(NamedKey::PageDown) => return InputAction::ScrollDown(10),
-            _ => {}
-        }
-    }
-
-    // Font zoom & Preferences (Ctrl+,) shortcuts
-    if ctrl && !alt {
-        if let Key::Character(ref s) = logical_key {
-            match s.as_str() {
-                "+" | "=" => return InputAction::ZoomIn,
-                "-" => return InputAction::ZoomOut,
-                "0" => return InputAction::ZoomReset,
-                "," => return InputAction::OpenPreferences,
-                _ => {}
-            }
-        }
-    }
 
     // Xterm modifier parameter: 1 + (shift?1:0) + (alt?2:0) + (ctrl?4:0)
     let xterm_mod = 1 + (shift as u8) + ((alt as u8) * 2) + ((ctrl as u8) * 4);
@@ -143,15 +332,7 @@ pub(crate) fn translate_key_parts(
                 }
             }
             let bytes = match named {
-                NamedKey::Enter => {
-                    if shift && !ctrl && !alt {
-                        // Also allow Shift+Enter CSI u when app uses modern readline/CLIs?
-                        // Keep standard CR when kitty mode is off; Shift+Enter in Kitty mode handled above.
-                        b"\r".to_vec()
-                    } else {
-                        b"\r".to_vec()
-                    }
-                }
+                NamedKey::Enter => b"\r".to_vec(),
                 NamedKey::Backspace => {
                     if alt {
                         b"\x1b\x7f".to_vec()
@@ -386,11 +567,13 @@ mod tests {
 
     #[test]
     fn ignores_dead_keys_for_ime_composition() {
+        let km = KeyMap::default();
         let action = translate_key_parts(
             &Key::Dead(Some('´')),
             Some("´"),
             ModifiersState::empty(),
             TerminalModes::default(),
+            &km,
         );
         assert_eq!(action, InputAction::None);
 
@@ -399,35 +582,65 @@ mod tests {
             None,
             ModifiersState::empty(),
             TerminalModes::default(),
+            &km,
         );
         assert_eq!(action_none, InputAction::None);
     }
 
     #[test]
     fn workspace_and_prompt_shortcuts() {
+        let km = KeyMap::default();
         let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
         let ctrl_alt = ModifiersState::CONTROL | ModifiersState::ALT;
         let modes = TerminalModes::default();
 
         assert_eq!(
-            translate_key_parts(&Key::Character("z".into()), None, ctrl_shift, modes),
+            translate_key_parts(&Key::Character("z".into()), None, ctrl_shift, modes, &km),
             InputAction::TogglePaneZoom
         );
         assert_eq!(
-            translate_key_parts(&Key::Named(NamedKey::PageUp), None, ctrl_shift, modes),
+            translate_key_parts(&Key::Character("p".into()), None, ctrl_shift, modes, &km),
+            InputAction::OpenCommandPalette
+        );
+        assert_eq!(
+            translate_key_parts(&Key::Character("r".into()), None, ctrl_shift, modes, &km),
+            InputAction::RenameTab
+        );
+        assert_eq!(
+            translate_key_parts(&Key::Named(NamedKey::PageUp), None, ctrl_shift, modes, &km),
             InputAction::JumpPrevPrompt
         );
         assert_eq!(
-            translate_key_parts(&Key::Named(NamedKey::PageDown), None, ctrl_shift, modes),
+            translate_key_parts(&Key::Named(NamedKey::PageDown), None, ctrl_shift, modes, &km),
             InputAction::JumpNextPrompt
         );
         assert_eq!(
-            translate_key_parts(&Key::Named(NamedKey::ArrowRight), None, ctrl_alt, modes),
+            translate_key_parts(&Key::Named(NamedKey::ArrowRight), None, ctrl_alt, modes, &km),
             InputAction::ResizePane(FocusDir::Right)
         );
         assert_eq!(
-            translate_key_parts(&Key::Character("0".into()), None, ctrl_alt, modes),
+            translate_key_parts(&Key::Character("0".into()), None, ctrl_alt, modes, &km),
             InputAction::EqualizeSplits
+        );
+    }
+
+    #[test]
+    fn custom_toml_keybindings_override_and_unbind() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("Ctrl+Shift+K".to_string(), "command_palette".to_string());
+        overrides.insert("Ctrl+Shift+P".to_string(), "none".to_string());
+        let km = KeyMap::from_overrides(&overrides);
+        let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let modes = TerminalModes::default();
+
+        assert_eq!(
+            translate_key_parts(&Key::Character("k".into()), None, ctrl_shift, modes, &km),
+            InputAction::OpenCommandPalette
+        );
+        // Unbound Ctrl+Shift+P now falls through to control byte 0x10
+        assert_eq!(
+            translate_key_parts(&Key::Character("p".into()), None, ctrl_shift, modes, &km),
+            InputAction::SendBytes(vec![0x10])
         );
     }
 }

@@ -1,16 +1,24 @@
 [package]
 name = "ttyphon"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "A Linux terminal emulator built from scratch in Rust with hybrid CPU/GPU renderer architecture"
+license = "MIT"
+description = "Modern Linux terminal emulator in Rust with hybrid GPU/CPU rendering, Kitty Graphics, and built-in MCP server"
+repository = "https://github.com/monkeyweb-orion/ttyphon"
+homepage = "https://github.com/monkeyweb-orion/ttyphon"
+readme = "README.md"
+keywords = ["terminal", "emulator", "linux", "mcp", "rust"]
+categories = ["command-line-utilities", "gui"]
 
 [dependencies]
 arboard = { version = "3", features = ["wayland-data-control"] }
 cosmic-text = "0.19"
+flate2 = "1.1"
 glow = "0.18"
 glutin = "0.32"
 glutin-winit = "0.5"
 libc = "0.2"
+png = "0.18"
 raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -24,3 +32,4 @@ winit = "0.30"
 lto = true
 codegen-units = 1
 opt-level = 3
+strip = "symbols"

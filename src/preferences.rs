@@ -3,6 +3,7 @@ use crate::i18n::{Locale, Strings, LANGUAGE_CHOICES};
 use crate::workspace::Rect;
 
 const PADDING_CHOICES: &[u32] = &[0, 4, 8, 12, 16, 24];
+const OPACITY_CHOICES: &[f32] = &[1.0, 0.95, 0.90, 0.85, 0.80, 0.70, 0.60, 0.50, 0.30, 0.0];
 const SCROLLBACK_CHOICES: &[usize] = &[2_000, 5_000, 10_000, 25_000, 50_000];
 const CURSOR_STYLE_CHOICES: &[&str] = &["block", "bar", "underline"];
 const BACKEND_CHOICES: &[&str] = &["auto", "gpu", "cpu"];
@@ -11,6 +12,8 @@ const BACKEND_CHOICES: &[&str] = &["auto", "gpu", "cpu"];
 pub enum PrefField {
     Language,
     Theme,
+    Opacity,
+    TransparentChrome,
     FontFamily,
     FontSize,
     Padding,
@@ -27,6 +30,8 @@ pub enum PrefField {
 const PREF_FIELDS: &[PrefField] = &[
     PrefField::Language,
     PrefField::Theme,
+    PrefField::Opacity,
+    PrefField::TransparentChrome,
     PrefField::FontFamily,
     PrefField::FontSize,
     PrefField::Padding,
@@ -281,6 +286,17 @@ impl PreferencesState {
                 let next = (cur + dir).rem_euclid(len) as usize;
                 config.apply_theme_preset(&THEME_PRESETS[next]);
             }
+            PrefField::Opacity => {
+                let cur = OPACITY_CHOICES
+                    .iter()
+                    .position(|&o| (o - config.window.opacity).abs() < 0.02)
+                    .unwrap_or(0) as isize;
+                let next = (cur + dir).rem_euclid(OPACITY_CHOICES.len() as isize) as usize;
+                config.window.opacity = OPACITY_CHOICES[next];
+            }
+            PrefField::TransparentChrome => {
+                config.window.transparent_chrome = !config.window.transparent_chrome;
+            }
             PrefField::FontFamily => {
                 let mut options = Vec::with_capacity(self.available_fonts.len() + 1);
                 options.push(String::new());
@@ -352,6 +368,8 @@ fn field_label(field: PrefField, s: &'static Strings) -> &'static str {
     match field {
         PrefField::Language => s.pref_language,
         PrefField::Theme => s.pref_theme,
+        PrefField::Opacity => s.pref_opacity,
+        PrefField::TransparentChrome => s.pref_transparent_chrome,
         PrefField::FontFamily => s.pref_font_family,
         PrefField::FontSize => s.pref_font_size,
         PrefField::Padding => s.pref_padding,
@@ -388,6 +406,8 @@ fn format_field_value(
             .matching_theme_index()
             .map(|i| THEME_PRESETS[i].name.to_string())
             .unwrap_or_else(|| s.val_custom.to_string()),
+        PrefField::Opacity => format!("{:.0}%", config.window.opacity * 100.0),
+        PrefField::TransparentChrome => on_off(config.window.transparent_chrome, s),
         PrefField::FontFamily => {
             if config.font.family.trim().is_empty() {
                 s.val_system_default.to_string()
@@ -439,12 +459,26 @@ mod tests {
         prefs.adjust_selected(1, &mut cfg);
         assert_eq!(cfg.matching_theme_index(), Some(1));
 
-        // Row 2 = FontFamily: "" -> DejaVu Sans Mono
+        // Row 2 = Opacity: 1.0 -> 0.95, and stepping backwards wraps to 0.0 (fully transparent)
+        prefs.move_selection(1);
+        prefs.adjust_selected(1, &mut cfg);
+        assert!((cfg.window.opacity - 0.95).abs() < 0.01);
+        prefs.adjust_selected(-1, &mut cfg);
+        prefs.adjust_selected(-1, &mut cfg);
+        assert!((cfg.window.opacity - 0.0).abs() < 0.01);
+
+        // Row 3 = TransparentChrome: true -> false
+        prefs.move_selection(1);
+        assert!(cfg.window.transparent_chrome);
+        prefs.adjust_selected(1, &mut cfg);
+        assert!(!cfg.window.transparent_chrome);
+
+        // Row 4 = FontFamily: "" -> DejaVu Sans Mono
         prefs.move_selection(1);
         prefs.adjust_selected(1, &mut cfg);
         assert_eq!(cfg.font.family, "DejaVu Sans Mono");
 
-        // Row 3 = FontSize: 15.0 -> 16.0
+        // Row 5 = FontSize: 15.0 -> 16.0
         prefs.move_selection(1);
         prefs.adjust_selected(1, &mut cfg);
         assert_eq!(cfg.font.size, 16.0);
@@ -456,8 +490,8 @@ mod tests {
         let mut prefs = PreferencesState::default();
         prefs.open_with_fonts(Vec::new());
 
-        // Jump to CursorStyle (index 6) and cycle block -> bar -> underline -> block
-        prefs.selected_idx = 6;
+        // Jump to CursorStyle (index 8) and cycle block -> bar -> underline -> block
+        prefs.selected_idx = 8;
         assert_eq!(prefs.adjust_selected(1, &mut cfg), PrefOutcome::ConfigChanged);
         assert_eq!(cfg.terminal.cursor_style, "bar");
         prefs.adjust_selected(1, &mut cfg);

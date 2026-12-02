@@ -5,12 +5,14 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use serde_json::json;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event_loop::EventLoopProxy;
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::window::{CursorIcon, Window};
 
@@ -18,11 +20,15 @@ use crate::cli::CliOverrides;
 use crate::clipboard::{encode_paste, ClipboardManager};
 use crate::config::Config;
 use crate::i18n::Locale;
-use crate::ipc::{IncomingIpc, IpcServer};
+use crate::input::KeyMap;
+use crate::ipc::{IncomingIpc, IpcResponse, IpcServer};
 use crate::menu::MenuState;
+use crate::palette_cmd::CommandPaletteState;
 use crate::preferences::PreferencesState;
 use crate::pty::Pty;
-use crate::renderer::{compute_grid_size, pixel_to_cell_in_rect, Renderer, DIVIDER_PX};
+use crate::renderer::{
+    compute_grid_size, pixel_to_cell_in_rect, ConfirmDialogRenderData, Renderer, DIVIDER_PX,
+};
 use crate::terminal::palette::Palette;
 use crate::terminal::{MouseMode, SearchMatch, Terminal};
 use crate::workspace::{DividerHandle, Pane, PaneId, Rect, SplitDirection, Workspace};
@@ -65,12 +71,36 @@ pub(super) struct ImePreedit {
     pub cursor: Option<(usize, usize)>,
 }
 
+pub(super) enum ConfirmKind {
+    ClosePane(PaneId),
+    CloseWindow,
+    McpExecute {
+        pane_id: PaneId,
+        command: String,
+        reply_tx: SyncSender<IpcResponse>,
+    },
+}
+
+pub(super) struct ConfirmDialogState {
+    pub kind: ConfirmKind,
+    pub allow_hovered: bool,
+    pub deny_hovered: bool,
+}
+
+pub(super) struct PendingCommandWaiter {
+    pub pane_id: PaneId,
+    pub initial_completed: usize,
+    pub deadline: Instant,
+    pub reply_tx: SyncSender<IpcResponse>,
+}
+
 pub struct App {
     pub(super) cli: CliOverrides,
     pub(super) config: Config,
     pub(super) config_path: Option<PathBuf>,
     pub(super) locale: Locale,
     pub(super) palette: Palette,
+    pub(super) keymap: KeyMap,
     pub(super) proxy: EventLoopProxy<AppEvent>,
     pub(super) clipboard: ClipboardManager,
     pub(super) window: Option<Arc<Window>>,
@@ -79,6 +109,10 @@ pub struct App {
     pub(super) workspace: Workspace,
     pub(super) menu: MenuState,
     pub(super) preferences: PreferencesState,
+    pub(super) palette_cmd: CommandPaletteState,
+    pub(super) confirm_dialog: Option<ConfirmDialogState>,
+    pub(super) rename_tab_value: Option<String>,
+    pub(super) pending_waiters: Vec<PendingCommandWaiter>,
     pub(super) search: SearchState,
     pub(super) modifiers: ModifiersState,
 
@@ -115,6 +149,7 @@ impl App {
     ) -> Self {
         let locale = Locale::resolve(&config.window.language);
         let palette = config.build_palette();
+        let keymap = KeyMap::from_overrides(&config.keybindings);
         let show_menu_bar = config.window.show_menu_bar;
         Self {
             cli,
@@ -122,6 +157,7 @@ impl App {
             config_path,
             locale,
             palette,
+            keymap,
             proxy,
             clipboard: ClipboardManager::new(),
             window: None,
@@ -130,6 +166,10 @@ impl App {
             workspace: Workspace::new(),
             menu: MenuState::new(show_menu_bar),
             preferences: PreferencesState::default(),
+            palette_cmd: CommandPaletteState::default(),
+            confirm_dialog: None,
+            rename_tab_value: None,
+            pending_waiters: Vec::new(),
             search: SearchState::default(),
             modifiers: ModifiersState::empty(),
             window_focused: true,
@@ -417,6 +457,8 @@ impl App {
                     SplitDirection::Vertical => CursorIcon::NsResize,
                 }
             } else if self.preferences.open
+                || self.palette_cmd.open
+                || self.confirm_dialog.is_some()
                 || self.menu.is_popup_open()
                 || self.cursor_px.1 < top_chrome
             {
@@ -599,6 +641,7 @@ impl App {
             self.menu.close_popups();
         }
         self.locale = Locale::resolve(&new_cfg.window.language);
+        self.keymap = KeyMap::from_overrides(&new_cfg.keybindings);
         self.config = new_cfg;
         if self.config.ipc.enabled {
             self.start_ipc_if_enabled();
@@ -622,6 +665,9 @@ impl App {
     pub(super) fn should_blink_cursor(&self) -> bool {
         if !self.window_focused
             || self.preferences.open
+            || self.palette_cmd.open
+            || self.confirm_dialog.is_some()
+            || self.rename_tab_value.is_some()
             || self.menu.is_popup_open()
             || self.search.active
             || self.ime_preedit.is_some()
@@ -635,6 +681,219 @@ impl App {
                 c.visible && c.blink && p.terminal.scroll_offset() == 0
             })
             .unwrap_or(false)
+    }
+
+    pub(super) fn compute_confirm_dialog_render(
+        &self,
+        win_w: u32,
+        win_h: u32,
+        cell_w: u32,
+        cell_h: u32,
+    ) -> Option<ConfirmDialogRenderData> {
+        let dlg = self.confirm_dialog.as_ref()?;
+        let s = self.locale.strings();
+        let (title, body) = match &dlg.kind {
+            ConfirmKind::ClosePane(_) | ConfirmKind::CloseWindow => {
+                (s.confirm_close_title, s.confirm_close_body.to_string())
+            }
+            ConfirmKind::McpExecute { command, .. } => {
+                let single_line: String = command
+                    .chars()
+                    .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                    .take(80)
+                    .collect();
+                (s.confirm_mcp_title, format!("$ {single_line}"))
+            }
+        };
+
+        let panel_w = (cell_w * 64 + 32)
+            .max(440)
+            .min(win_w.saturating_sub(24).max(260));
+        let panel_h = (cell_h * 4 + 54).min(win_h.saturating_sub(24).max(110));
+        let x0 = win_w.saturating_sub(panel_w) / 2;
+        let y0 = win_h.saturating_sub(panel_h) / 2;
+        let btn_h = cell_h + 10;
+        let btn_y = y0 + panel_h.saturating_sub(btn_h + 12);
+        let deny_w = (s.btn_deny.chars().count() as u32 * cell_w + 24).max(110);
+        let allow_w = (s.btn_allow.chars().count() as u32 * cell_w + 24).max(120);
+        let deny_btn = Rect::new(x0 + panel_w.saturating_sub(deny_w + 14), btn_y, deny_w, btn_h);
+        let allow_btn = Rect::new(deny_btn.x.saturating_sub(allow_w + 10), btn_y, allow_w, btn_h);
+
+        Some(ConfirmDialogRenderData {
+            rect: Rect::new(x0, y0, panel_w, panel_h),
+            title,
+            body,
+            allow_btn,
+            allow_label: s.btn_allow,
+            allow_hovered: dlg.allow_hovered,
+            deny_btn,
+            deny_label: s.btn_deny,
+            deny_hovered: dlg.deny_hovered,
+        })
+    }
+
+    pub(super) fn resolve_confirm_dialog(&mut self, allow: bool, event_loop: &ActiveEventLoop) {
+        let Some(dlg) = self.confirm_dialog.take() else {
+            return;
+        };
+        match dlg.kind {
+            ConfirmKind::ClosePane(pid) => {
+                if allow {
+                    let empty = self.workspace.remove_pane(pid);
+                    if empty {
+                        event_loop.exit();
+                        return;
+                    }
+                    self.search.clear();
+                    self.sync_all_panes_to_layout();
+                    self.update_window_title();
+                }
+            }
+            ConfirmKind::CloseWindow => {
+                if allow {
+                    event_loop.exit();
+                    return;
+                }
+            }
+            ConfirmKind::McpExecute {
+                pane_id,
+                command,
+                reply_tx,
+            } => {
+                if allow {
+                    if let Some(pane) = self.workspace.panes.get_mut(&pane_id) {
+                        let mut payload = command;
+                        if !payload.ends_with('\r') && !payload.ends_with('\n') {
+                            payload.push('\r');
+                        }
+                        let payload = payload.replace('\n', "\r");
+                        match pane.pty.write_all(payload.as_bytes()) {
+                            Ok(()) => {
+                                let _ = reply_tx.send(IpcResponse::ok(json!({
+                                    "pane_id": pane_id,
+                                    "executed": true,
+                                    "approved_by_user": true,
+                                })));
+                            }
+                            Err(err) => {
+                                let _ = reply_tx
+                                    .send(IpcResponse::err(format!("Failed writing to PTY: {err}")));
+                            }
+                        }
+                    } else {
+                        let _ = reply_tx
+                            .send(IpcResponse::err(format!("Pane {pane_id} no longer exists")));
+                    }
+                } else {
+                    let _ = reply_tx
+                        .send(IpcResponse::err("User denied MCP command execution"));
+                }
+            }
+        }
+        self.update_cursor_icon();
+        self.request_redraw();
+    }
+
+    pub(super) fn request_close_pane(&mut self, pane_id: PaneId, event_loop: &ActiveEventLoop) {
+        let has_fg = self.config.terminal.confirm_close_running
+            && self
+                .workspace
+                .panes
+                .get(&pane_id)
+                .map(|p| p.pty.has_foreground_process())
+                .unwrap_or(false);
+        if has_fg && self.confirm_dialog.is_none() {
+            self.menu.close_popups();
+            self.palette_cmd.close();
+            self.confirm_dialog = Some(ConfirmDialogState {
+                kind: ConfirmKind::ClosePane(pane_id),
+                allow_hovered: false,
+                deny_hovered: false,
+            });
+            self.update_cursor_icon();
+            self.request_redraw();
+            return;
+        }
+        let empty = self.workspace.remove_pane(pane_id);
+        if empty {
+            event_loop.exit();
+            return;
+        }
+        self.search.clear();
+        self.sync_all_panes_to_layout();
+        self.update_window_title();
+        self.request_redraw();
+    }
+
+    pub(super) fn request_close_window(&mut self, event_loop: &ActiveEventLoop) {
+        let any_fg = self.config.terminal.confirm_close_running
+            && self
+                .workspace
+                .panes
+                .values()
+                .any(|p| p.pty.has_foreground_process());
+        if any_fg && self.confirm_dialog.is_none() {
+            self.menu.close_popups();
+            self.palette_cmd.close();
+            self.confirm_dialog = Some(ConfirmDialogState {
+                kind: ConfirmKind::CloseWindow,
+                allow_hovered: false,
+                deny_hovered: false,
+            });
+            self.update_cursor_icon();
+            self.request_redraw();
+            return;
+        }
+        event_loop.exit();
+    }
+
+    pub(super) fn check_command_waiters(&mut self, updated_pane: Option<PaneId>) {
+        if self.pending_waiters.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let waiters = std::mem::take(&mut self.pending_waiters);
+        for w in waiters {
+            if let Some(pane) = self.workspace.panes.get(&w.pane_id) {
+                let completed = pane.terminal.completed_command_count();
+                if (updated_pane.is_none() || updated_pane == Some(w.pane_id))
+                    && completed > w.initial_completed
+                {
+                    let snap = pane.terminal.last_command_snapshot();
+                    let resp = match snap {
+                        Some(s) => IpcResponse::ok(json!({
+                            "pane_id": w.pane_id,
+                            "completed": true,
+                            "command": s.command,
+                            "output": s.output,
+                            "exit_code": s.exit_code,
+                            "cwd": s.cwd,
+                        })),
+                        None => IpcResponse::ok(json!({
+                            "pane_id": w.pane_id,
+                            "completed": true,
+                        })),
+                    };
+                    let _ = w.reply_tx.send(resp);
+                    continue;
+                }
+                if now >= w.deadline {
+                    let _ = w.reply_tx.send(IpcResponse::err(
+                        "Timed out waiting for OSC 133;D command completion",
+                    ));
+                    continue;
+                }
+                self.pending_waiters.push(w);
+            } else {
+                let _ = w
+                    .reply_tx
+                    .send(IpcResponse::err(format!("Pane {} closed", w.pane_id)));
+            }
+        }
+    }
+
+    pub(super) fn next_waiter_deadline(&self) -> Option<Instant> {
+        self.pending_waiters.iter().map(|w| w.deadline).min()
     }
 
     pub(super) fn update_ime_cursor_area(

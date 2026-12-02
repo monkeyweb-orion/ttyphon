@@ -145,7 +145,22 @@ impl Terminal {
 impl Perform for Terminal {
     fn print(&mut self, c: char) {
         let width = UnicodeWidthChar::width(c).unwrap_or(1);
-        if width == 0 {
+
+        // Attach ZWJ-joined emoji or zero-width combining marks / variation selectors to previous cell
+        if self.zwj_pending {
+            self.zwj_pending = false;
+            if let Some(prev_col) = self.prev_grapheme_col() {
+                self.append_grapheme_to_cell(self.cursor.row, prev_col, c);
+                return;
+            }
+        }
+        if width == 0 || matches!(c, '\u{200D}' | '\u{FE0E}' | '\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}') {
+            if let Some(prev_col) = self.prev_grapheme_col() {
+                self.append_grapheme_to_cell(self.cursor.row, prev_col, c);
+                if c == '\u{200D}' {
+                    self.zwj_pending = true;
+                }
+            }
             return;
         }
 
@@ -181,6 +196,7 @@ impl Perform for Terminal {
             underline_color: self.underline_color,
             flags,
             link_id: self.active_link_id,
+            extra_id: 0,
         };
 
         if width == 2 && self.cursor.col + 1 < self.cols {
@@ -193,6 +209,7 @@ impl Perform for Terminal {
                 underline_color: self.underline_color,
                 flags: spacer_flags,
                 link_id: self.active_link_id,
+                extra_id: 0,
             };
         }
 
@@ -494,6 +511,7 @@ impl Perform for Terminal {
                             row.clear(blank);
                         }
                         self.scrollback.clear();
+                        self.graphics.clear();
                         self.scroll_offset = 0;
                         self.selection = None;
                     }
@@ -712,6 +730,7 @@ impl Perform for Terminal {
                             block.end_row = Some(abs_row);
                             block.exit_code = exit_code;
                         }
+                        self.completed_commands = self.completed_commands.wrapping_add(1);
                     }
                     _ => {}
                 }
@@ -729,8 +748,8 @@ impl Perform for Terminal {
     }
 }
 
-/// Minimal, dependency-free standard Base64 decoder for OSC 52 clipboard payloads.
-fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
+/// Minimal, dependency-free standard Base64 decoder for OSC 52 and Kitty Graphics payloads.
+pub(super) fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
     fn val(b: u8) -> Option<u8> {
         match b {
             b'A'..=b'Z' => Some(b - b'A'),

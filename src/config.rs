@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,6 +17,10 @@ padding_x = 8
 padding_y = 8
 title = "ttyphon"
 show_menu_bar = true
+# Background opacity from 0.0 (fully transparent) to 1.0 (opaque); requires a Wayland/X11 compositor
+opacity = 1.0
+# Apply background opacity to the menu bar and tab bar as well
+transparent_chrome = true
 # "auto" (OS locale), "pt-BR", "en-US", "es-ES", "fr-FR", "de-DE"
 language = "auto"
 
@@ -38,6 +43,10 @@ cursor_blink_interval_ms = 530
 inherit_cwd = true
 # Show subtle OSC 133 command status markers on the left edge of prompt lines
 show_prompt_markers = true
+# Ask before closing a pane that has an active foreground process
+confirm_close_running = true
+# Enable programming ligatures via cosmic-text run shaping
+ligatures = true
 
 [renderer]
 # "auto", "cpu", or "gpu"
@@ -53,8 +62,13 @@ selection_fg = "#C0CAF5"
 [ipc]
 # Opt-in local Unix socket (0600 permissions) for AI/MCP & external tooling integration
 enabled = false
-# When true, external IPC/MCP clients may send Enter (\r) to execute commands directly
+# When true, external IPC/MCP clients may send Enter (\r) without interactive UI approval
 allow_execute = false
+# When true (and allow_execute = false), prompt inside ttyphon UI to approve/deny MCP execute=true requests
+prompt_on_execute = true
+
+[keybindings]
+# Override any shortcut: "Ctrl+Shift+P" = "command_palette", or set to "none" to unbind
 "##;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -66,13 +80,25 @@ pub struct Config {
     pub renderer: RendererConfig,
     pub colors: ColorsConfig,
     pub ipc: IpcConfig,
+    pub keybindings: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IpcConfig {
     pub enabled: bool,
     pub allow_execute: bool,
+    pub prompt_on_execute: bool,
+}
+
+impl Default for IpcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allow_execute: false,
+            prompt_on_execute: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +110,8 @@ pub struct WindowConfig {
     pub padding_y: u32,
     pub title: String,
     pub show_menu_bar: bool,
+    pub opacity: f32,
+    pub transparent_chrome: bool,
     pub language: String,
 }
 
@@ -96,6 +124,8 @@ impl Default for WindowConfig {
             padding_y: 8,
             title: "ttyphon".to_string(),
             show_menu_bar: true,
+            opacity: 1.0,
+            transparent_chrome: true,
             language: "auto".to_string(),
         }
     }
@@ -128,6 +158,8 @@ pub struct TerminalConfig {
     pub cursor_blink_interval_ms: u64,
     pub inherit_cwd: bool,
     pub show_prompt_markers: bool,
+    pub confirm_close_running: bool,
+    pub ligatures: bool,
 }
 
 impl Default for TerminalConfig {
@@ -141,6 +173,8 @@ impl Default for TerminalConfig {
             cursor_blink_interval_ms: 530,
             inherit_cwd: true,
             show_prompt_markers: true,
+            confirm_close_running: true,
+            ligatures: true,
         }
     }
 }
@@ -316,6 +350,11 @@ impl Config {
         self.window.height = self.window.height.clamp(120, 8192);
         self.window.padding_x = self.window.padding_x.min(128);
         self.window.padding_y = self.window.padding_y.min(128);
+        self.window.opacity = if self.window.opacity.is_finite() {
+            self.window.opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         self.font.size = self.font.size.clamp(8.0, 72.0);
         self.terminal.scrollback = self.terminal.scrollback.min(200_000);
         self.terminal.cursor_style = CursorShape::from_config_str(&self.terminal.cursor_style)
@@ -455,5 +494,28 @@ mod tests {
         .expect("valid workspace options");
         assert!(!cfg.terminal.inherit_cwd);
         assert!(!cfg.terminal.show_prompt_markers);
+    }
+
+    #[test]
+    fn parses_transparency_options_and_clamps_full_range() {
+        let mut cfg: Config = toml::from_str(
+            r#"
+            [window]
+            opacity = 0.0
+            transparent_chrome = false
+            "#,
+        )
+        .expect("valid transparency options");
+        cfg.sanitize();
+        assert_eq!(cfg.window.opacity, 0.0);
+        assert!(!cfg.window.transparent_chrome);
+
+        cfg.window.opacity = -0.5;
+        cfg.sanitize();
+        assert_eq!(cfg.window.opacity, 0.0);
+
+        cfg.window.opacity = 1.5;
+        cfg.sanitize();
+        assert_eq!(cfg.window.opacity, 1.0);
     }
 }

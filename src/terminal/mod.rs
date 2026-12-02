@@ -1,4 +1,5 @@
 pub mod cell;
+pub mod graphics;
 pub mod grid;
 pub mod palette;
 mod parser;
@@ -9,6 +10,7 @@ use std::collections::VecDeque;
 use vte::Parser;
 
 use self::cell::{CellFlags, Color, CursorShape};
+use self::graphics::{ApcSplitter, GraphicsStore, ImagePlacement, SplitChunk};
 use self::grid::Row;
 use self::palette::Palette;
 use self::selection::{is_word_char, AbsPoint, Selection, SelectionMode};
@@ -16,6 +18,7 @@ use self::selection::{is_word_char, AbsPoint, Selection, SelectionMode};
 const DEFAULT_MAX_SCROLLBACK: usize = 10_000;
 pub(super) const MAX_COMMAND_BLOCKS: usize = 500;
 const MAX_STORED_LINKS: usize = 4_096;
+const MAX_STORED_GRAPHEMES: usize = 16_384;
 pub(super) const MAX_KITTY_STACK: usize = 16;
 const MAX_PENDING_RESPONSES: usize = 64;
 const MAX_PENDING_NOTIFICATIONS: usize = 8;
@@ -183,10 +186,15 @@ pub struct Terminal {
     // Hyperlinks (OSC 8), semantic command blocks (OSC 133), Kitty keyboard stack, notifications
     pub(super) links: Vec<String>,
     pub(super) active_link_id: u32,
+    pub(super) graphemes: Vec<String>,
+    pub(super) zwj_pending: bool,
     pub(super) command_blocks: VecDeque<CommandBlock>,
+    pub(super) completed_commands: usize,
     pub(super) kitty_stack_primary: Vec<u8>,
     pub(super) kitty_stack_alt: Vec<u8>,
     pub(super) notifications: Vec<TerminalNotification>,
+    pub(super) graphics: GraphicsStore,
+    apc_splitter: ApcSplitter,
 
     // Responses to send back to the PTY (e.g. DSR cursor position reports, Kitty queries)
     pub(super) responses: Vec<Vec<u8>>,
@@ -238,10 +246,15 @@ impl Terminal {
             dirty: true,
             links: Vec::new(),
             active_link_id: 0,
+            graphemes: Vec::new(),
+            zwj_pending: false,
             command_blocks: VecDeque::new(),
+            completed_commands: 0,
             kitty_stack_primary: Vec::new(),
             kitty_stack_alt: Vec::new(),
             notifications: Vec::new(),
+            graphics: GraphicsStore::default(),
+            apc_splitter: ApcSplitter::default(),
             responses: Vec::new(),
             clipboard_writes: Vec::new(),
             parser: Parser::new(),
@@ -257,15 +270,101 @@ impl Terminal {
         self.dirty = true;
     }
 
-    /// Feeds raw bytes from the PTY through the VTE parser and mutates terminal state.
+    /// Feeds raw bytes from the PTY through the APC graphics splitter and VTE parser.
     pub fn process_bytes(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        let mut parser = std::mem::replace(&mut self.parser, Parser::new());
-        parser.advance(self, bytes);
-        self.parser = parser;
+        let chunks = self.apc_splitter.push(bytes);
+        for chunk in chunks {
+            match chunk {
+                SplitChunk::VteBytes(vte_bytes) => {
+                    let mut parser = std::mem::replace(&mut self.parser, Parser::new());
+                    parser.advance(self, &vte_bytes);
+                    self.parser = parser;
+                }
+                SplitChunk::KittyApc(apc_body) => {
+                    let abs_row = self.current_abs_row();
+                    let col = self.cursor.col;
+                    let cols = self.cols;
+                    let outcome = self
+                        .graphics
+                        .handle_kitty_apc(&apc_body, abs_row, col, cols);
+                    if let Some(resp) = outcome.response {
+                        self.push_response(resp);
+                    }
+                    for _ in 0..outcome.advance_rows {
+                        self.line_feed();
+                    }
+                    if let Some(new_col) = outcome.advance_col {
+                        self.cursor.col = new_col.min(self.cols.saturating_sub(1));
+                    }
+                }
+            }
+        }
         self.dirty = true;
+    }
+
+    pub fn image_placements(&self) -> &[ImagePlacement] {
+        &self.graphics.placements
+    }
+
+    pub fn completed_command_count(&self) -> usize {
+        self.completed_commands
+    }
+
+    /// Returns the full multi-codepoint grapheme text for a cell with `extra_id > 0`.
+    pub fn cell_grapheme(&self, extra_id: u32) -> Option<&str> {
+        if extra_id == 0 {
+            return None;
+        }
+        self.graphemes.get((extra_id - 1) as usize).map(String::as_str)
+    }
+
+    pub(super) fn prev_grapheme_col(&self) -> Option<usize> {
+        let row = &self.grid[self.cursor.row].cells;
+        let idx = if self.cursor.pending_wrap {
+            self.cursor.col
+        } else if self.cursor.col > 0 {
+            self.cursor.col - 1
+        } else {
+            return None;
+        };
+        if idx >= row.len() {
+            return None;
+        }
+        if row[idx].flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+            idx.checked_sub(1)
+        } else {
+            Some(idx)
+        }
+    }
+
+    pub(super) fn append_grapheme_to_cell(&mut self, row_idx: usize, col_idx: usize, extra: char) {
+        let cell = self.grid[row_idx].cells[col_idx];
+        let mut combined = if cell.extra_id > 0 {
+            self.graphemes
+                .get((cell.extra_id - 1) as usize)
+                .cloned()
+                .unwrap_or_else(|| cell.ch.to_string())
+        } else {
+            cell.ch.to_string()
+        };
+        if combined.len() >= 64 {
+            return;
+        }
+        combined.push(extra);
+        let id = if let Some(pos) = self.graphemes.iter().rposition(|g| g == &combined) {
+            (pos + 1) as u32
+        } else if self.graphemes.len() < MAX_STORED_GRAPHEMES {
+            self.graphemes.push(combined);
+            self.graphemes.len() as u32
+        } else {
+            let slot = (self.graphemes.len() - 1).min(MAX_STORED_GRAPHEMES - 1);
+            self.graphemes[slot] = combined;
+            (slot + 1) as u32
+        };
+        self.grid[row_idx].cells[col_idx].extra_id = id;
     }
 
     pub fn take_responses(&mut self) -> Vec<Vec<u8>> {
@@ -326,14 +425,27 @@ impl Terminal {
 
     /// Extracts the most recent OSC 133 semantic command block (command, output, exit_code, cwd).
     pub fn last_command_snapshot(&self) -> Option<CommandSnapshot> {
-        // Prefer the most recent block that actually executed (has output_start_row or exit_code)
         let block = self
             .command_blocks
             .iter()
             .rev()
             .find(|b| b.output_start_row.is_some() || b.exit_code.is_some())
             .or_else(|| self.command_blocks.back())?;
+        self.snapshot_for_block(block)
+    }
 
+    /// Lists up to `limit` most recent OSC 133 semantic command blocks in chronological order.
+    pub fn list_command_snapshots(&self, limit: usize) -> Vec<CommandSnapshot> {
+        let cap = limit.clamp(1, 100);
+        let start = self.command_blocks.len().saturating_sub(cap);
+        self.command_blocks
+            .iter()
+            .skip(start)
+            .filter_map(|b| self.snapshot_for_block(b))
+            .collect()
+    }
+
+    fn snapshot_for_block(&self, block: &CommandBlock) -> Option<CommandSnapshot> {
         let total_rows = self.scrollback_len() + self.rows;
         if total_rows == 0 {
             return None;
@@ -358,13 +470,11 @@ impl Terminal {
                     command.push('\n');
                 }
                 if self.abs_row_is_wrapped(r) && r < cmd_end_row {
-                    for cell in slice {
-                        if !cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
-                            command.push(cell.ch);
-                        }
-                    }
+                    self.append_cells_text(slice, &mut command);
                 } else {
-                    command.push_str(&Self::row_to_string(slice));
+                    let mut tmp = String::new();
+                    self.append_cells_text(slice, &mut tmp);
+                    command.push_str(tmp.trim_end());
                 }
             }
         }
@@ -382,13 +492,11 @@ impl Terminal {
                 for r in out_start..=out_end {
                     if let Some(row_cells) = self.abs_row_slice(r) {
                         if self.abs_row_is_wrapped(r) && r < out_end {
-                            for cell in row_cells {
-                                if !cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
-                                    current.push(cell.ch);
-                                }
-                            }
+                            self.append_cells_text(row_cells, &mut current);
                         } else {
-                            current.push_str(&Self::row_to_string(row_cells));
+                            let mut tmp = String::new();
+                            self.append_cells_text(row_cells, &mut tmp);
+                            current.push_str(tmp.trim_end());
                             out_lines.push(std::mem::take(&mut current));
                         }
                     }
@@ -408,6 +516,19 @@ impl Terminal {
             exit_code: block.exit_code,
             cwd: self.cwd.clone(),
         })
+    }
+
+    fn append_cells_text(&self, cells: &[cell::Cell], out: &mut String) {
+        for cell in cells {
+            if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            if let Some(cluster) = self.cell_grapheme(cell.extra_id) {
+                out.push_str(cluster);
+            } else {
+                out.push(cell.ch);
+            }
+        }
     }
 
     /// Returns the OSC 133 prompt marker status if visible row `vrow` starts a semantic command block.
@@ -770,12 +891,7 @@ impl Terminal {
             };
 
             let mut line = String::new();
-            for cell in &row_cells[c_start..=c_end] {
-                if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
-                    continue;
-                }
-                line.push(cell.ch);
-            }
+            self.append_cells_text(&row_cells[c_start..=c_end], &mut line);
             if row.wrapped && abs_row < end.row && c_end + 1 == row_cells.len() {
                 result.push_str(&line);
             } else {
@@ -1174,5 +1290,71 @@ mod tests {
         // Markers hidden on alternate screen
         term.process_bytes(b"\x1b[?1049h");
         assert_eq!(term.prompt_marker_at_visible_row(0), None);
+    }
+
+    #[test]
+    fn osc133_list_commands_and_completed_counter() {
+        let mut term = Terminal::new(30, 8);
+        assert_eq!(term.completed_command_count(), 0);
+        term.process_bytes(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd1\x1b]133;C\x07\r\nout1\r\n\x1b]133;D;0\x07");
+        term.process_bytes(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd2\x1b]133;C\x07\r\nout2\r\n\x1b]133;D;2\x07");
+        assert_eq!(term.completed_command_count(), 2);
+        let list = term.list_command_snapshots(10);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].command, "cmd1");
+        assert_eq!(list[0].exit_code, Some(0));
+        assert_eq!(list[1].command, "cmd2");
+        assert_eq!(list[1].exit_code, Some(2));
+    }
+
+    #[test]
+    fn kitty_graphics_query_rgba_and_chunked_transfer() {
+        let mut term = Terminal::new(20, 6);
+        // Query support
+        term.process_bytes(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+        assert_eq!(term.take_responses(), vec![b"\x1b_Gi=31;OK\x1b\\".to_vec()]);
+
+        // Transmit & display a 1x1 red RGBA pixel split across 2 chunks (base64("/wAA/w==") = [255,0,0,255])
+        term.process_bytes(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,c=2,r=2,m=1;/wAA\x1b\\");
+        assert!(term.image_placements().is_empty());
+        term.process_bytes(b"\x1b_Gm=0;/w==\x1b\\");
+
+        assert_eq!(term.image_placements().len(), 1);
+        let p = &term.image_placements()[0];
+        assert_eq!(p.image_id, 7);
+        assert_eq!(p.pixel_w, 1);
+        assert_eq!(p.pixel_h, 1);
+        assert_eq!(p.cols, 2);
+        assert_eq!(p.rows, 2);
+        assert_eq!(&p.rgba[..], &[255, 0, 0, 255]);
+        assert_eq!(term.take_responses(), vec![b"\x1b_Gi=7;OK\x1b\\".to_vec()]);
+
+        // Delete placement by ID
+        term.process_bytes(b"\x1b_Ga=d,d=i,i=7;\x1b\\");
+        assert!(term.image_placements().is_empty());
+    }
+
+    #[test]
+    fn grapheme_clusters_combining_and_zwj_emoji() {
+        let mut term = Terminal::new(20, 3);
+        // Decomposed 'e' + combining acute accent U+0301 -> 1 cell with grapheme cluster
+        term.process_bytes("cafe\u{0301} ".as_bytes());
+        assert_eq!(term.cursor().col, 5);
+        let accented = term.visible_cell(0, 3);
+        assert_eq!(accented.ch, 'e');
+        assert_eq!(term.cell_grapheme(accented.extra_id), Some("e\u{0301}"));
+
+        // Selection preserves combining grapheme
+        term.start_selection(0, 0, SelectionMode::Char);
+        term.update_selection(0, 3);
+        assert_eq!(term.selected_text().as_deref(), Some("cafe\u{0301}"));
+
+        // ZWJ emoji sequence attaches into single grapheme cell
+        term.process_bytes("\u{1F468}\u{200D}\u{1F4BB}".as_bytes());
+        let emoji_cell = term.visible_cell(0, 5);
+        assert_eq!(
+            term.cell_grapheme(emoji_cell.extra_id),
+            Some("\u{1F468}\u{200D}\u{1F4BB}")
+        );
     }
 }

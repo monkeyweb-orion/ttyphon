@@ -214,6 +214,12 @@ impl Pty {
         None
     }
 
+    /// Returns `true` if a foreground child process other than the login shell is currently running on the PTY.
+    pub fn has_foreground_process(&self) -> bool {
+        let fg_pid = unsafe { libc::tcgetpgrp(self.master_fd) };
+        fg_pid > 0 && fg_pid != self.child_pid
+    }
+
     #[allow(dead_code)]
     pub fn child_pid(&self) -> libc::pid_t {
         self.child_pid

@@ -149,6 +149,8 @@ pub struct Cell {
     pub flags: CellFlags,
     /// 1-based hyperlink ID into `Terminal::links` (`0` = no hyperlink).
     pub link_id: u32,
+    /// 1-based grapheme cluster ID into `Terminal::graphemes` (`0` = plain single `ch`).
+    pub extra_id: u32,
 }
 
 impl Default for Cell {
@@ -160,6 +162,7 @@ impl Default for Cell {
             underline_color: None,
             flags: CellFlags::EMPTY,
             link_id: 0,
+            extra_id: 0,
         }
     }
 }
@@ -173,6 +176,7 @@ impl Cell {
             underline_color: None,
             flags: CellFlags::EMPTY,
             link_id: 0,
+            extra_id: 0,
         }
     }
 
@@ -185,5 +189,6 @@ impl Cell {
             && self.underline_color.is_none()
             && self.flags == CellFlags::EMPTY
             && self.link_id == 0
+            && self.extra_id == 0
     }
 }

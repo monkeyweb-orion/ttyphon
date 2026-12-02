@@ -12,6 +12,7 @@ pub struct CliOverrides {
     pub shell: Option<String>,
     pub working_dir: Option<PathBuf>,
     pub font_size: Option<f32>,
+    pub opacity: Option<f32>,
     pub renderer_pref: Option<RendererPreference>,
     pub ipc_enabled: Option<bool>,
     pub language: Option<String>,
@@ -24,6 +25,7 @@ impl CliOverrides {
         let mut shell = None;
         let mut working_dir = None;
         let mut font_size = None;
+        let mut opacity = None;
         let mut renderer_pref = None;
         let mut ipc_enabled = None;
         let mut language = None;
@@ -73,6 +75,13 @@ impl CliOverrides {
                         font_size = Some(v.clamp(8.0, 72.0));
                     }
                 }
+                "--opacity" => {
+                    if let Some(v) = args.next().and_then(|s| s.parse::<f32>().ok()) {
+                        if v.is_finite() {
+                            opacity = Some(v.clamp(0.0, 1.0));
+                        }
+                    }
+                }
                 "--cpu" => renderer_pref = Some(RendererPreference::Cpu),
                 "--gpu" => renderer_pref = Some(RendererPreference::Gpu),
                 "--lang" => {
@@ -89,6 +98,7 @@ impl CliOverrides {
                            -e, --shell <PATH>             Shell executable to run (default: $SHELL)\n\
                            -d, --working-directory <DIR>  Initial working directory for the shell\n\
                                --font-size <PX>           Font size in pixels (default: 15)\n\
+                               --opacity <0.0-1.0>        Background opacity (0.0 transparent .. 1.0 opaque)\n\
                                --lang <CODE>              UI language (auto|pt-BR|en-US|es-ES|fr-FR|de-DE)\n\
                                --gpu                      Force OpenGL GPU renderer\n\
                                --cpu                      Force CPU softbuffer renderer\n\
@@ -142,6 +152,7 @@ impl CliOverrides {
             shell,
             working_dir,
             font_size,
+            opacity,
             renderer_pref,
             ipc_enabled,
             language,
@@ -161,6 +172,9 @@ impl CliOverrides {
         }
         if let Some(size) = self.font_size {
             cfg.font.size = size;
+        }
+        if let Some(opacity) = self.opacity {
+            cfg.window.opacity = opacity;
         }
         if let Some(pref) = self.renderer_pref {
             cfg.renderer.backend = match pref {

@@ -359,6 +359,8 @@ pub struct Tab {
     pub root: SplitNode,
     pub active_pane: PaneId,
     pub zoomed_pane: Option<PaneId>,
+    pub custom_title: Option<String>,
+    pub has_activity: bool,
 }
 
 impl Tab {
@@ -367,6 +369,8 @@ impl Tab {
             root: SplitNode::Leaf(initial_pane),
             active_pane: initial_pane,
             zoomed_pane: None,
+            custom_title: None,
+            has_activity: false,
         }
     }
 
@@ -533,6 +537,8 @@ impl Workspace {
                         root: new_root,
                         active_pane: new_active,
                         zoomed_pane: new_zoom,
+                        custom_title: tab.custom_title,
+                        has_activity: tab.has_activity,
                     },
                 );
             } else if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
@@ -568,19 +574,42 @@ impl Workspace {
     pub fn next_tab(&mut self) {
         if self.tabs.len() > 1 {
             self.active_tab = (self.active_tab + 1) % self.tabs.len();
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.has_activity = false;
+            }
         }
     }
 
     pub fn prev_tab(&mut self) {
         if self.tabs.len() > 1 {
             self.active_tab = (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.has_activity = false;
+            }
         }
     }
 
     pub fn select_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
             self.active_tab = index;
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.has_activity = false;
+            }
         }
+    }
+
+    /// Marks the tab owning `pane_id` with `has_activity = true` if it is not the currently active tab.
+    pub fn mark_pane_activity(&mut self, pane_id: PaneId) -> bool {
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if tab.root.contains(pane_id) {
+                if i != self.active_tab && !tab.has_activity {
+                    tab.has_activity = true;
+                    return true;
+                }
+                return false;
+            }
+        }
+        false
     }
 
     pub fn focus_neighbor(&mut self, dir: FocusDir, bounds: Rect, divider_px: u32) -> bool {

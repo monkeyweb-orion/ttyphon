@@ -1,0 +1,18 @@
+#compdef ttyphon
+
+_arguments -s \
+  '(-c --config)'{-c,--config}'[Path to ttyphon.toml config file]:file:_files' \
+  '--print-default-config[Print default TOML config and exit]' \
+  '--shell-integration[Print OSC 133/7 snippet]:shell:(bash zsh fish)' \
+  '(-e --shell)'{-e,--shell}'[Shell executable to run]:shell:_files' \
+  '(-d --working-directory)'{-d,--working-directory}'[Initial working directory]:dir:_files -/' \
+  '--font-size[Font size in pixels]:px:' \
+  '--opacity[Background opacity (0.0-1.0)]:opacity:(1.0 0.95 0.90 0.85 0.80 0.70 0.60 0.50 0.30 0.0)' \
+  '--lang[UI language]:lang:(auto pt-BR en-US es-ES fr-FR de-DE)' \
+  '--gpu[Force OpenGL GPU renderer]' \
+  '--cpu[Force CPU softbuffer renderer]' \
+  '--ipc[Enable local Unix socket IPC (0600)]' \
+  '--mcp[Run built-in MCP stdio server]' \
+  '--ipc-call[Send single IPC JSON request]:json:' \
+  '--socket[Explicit IPC socket path]:socket:_files' \
+  '(-h --help)'{-h,--help}'[Show help message]'

@@ -1,0 +1,83 @@
+.TH TTYPHON 1 "December 2026" "ttyphon 0.2.0" "User Commands"
+.SH NAME
+ttyphon \- modern Linux terminal emulator written in Rust
+.SH SYNOPSIS
+.B ttyphon
+[\fIOPTIONS\fR]
+.SH DESCRIPTION
+.B ttyphon
+is a Linux terminal emulator written in Rust with a hybrid GPU (OpenGL 3.3 / GLES 3.0)
+and CPU (softbuffer) renderer, native \fBcosmic-text\fR typography with programming ligatures
+and grapheme clusters, tabs and resizable splits with Pane Zoom, automatic reflow on resize,
+modern SGR underlines, Kitty Graphics inline images, OSC 133 semantic shell integration,
+and a built-in Model Context Protocol (MCP) server for AI clients.
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-config " " \fIPATH\fR
+Path to a TOML configuration file (default: \fI~/.config/ttyphon/ttyphon.toml\fR).
+.TP
+.B \-\-print-default-config
+Print the default TOML configuration to stdout and exit.
+.TP
+.BR \-\-shell-integration " " \fISHELL\fR
+Print the OSC 133 / OSC 7 shell integration snippet for \fBbash\fR, \fBzsh\fR, or \fBfish\fR.
+.TP
+.BR \-e ", " \-\-shell " " \fIPATH\fR
+Shell executable to spawn (defaults to \fB$SHELL\fR or \fI/bin/sh\fR).
+.TP
+.BR \-d ", " \-\-working-directory " " \fIDIR\fR
+Initial working directory for the shell.
+.TP
+.BR \-\-font-size " " \fIPX\fR
+Override font size in pixels (default: 15).
+.TP
+.BR \-\-opacity " " \fIVALUE\fR
+Background opacity from \fB0.0\fR (fully transparent) to \fB1.0\fR (opaque).
+.TP
+.BR \-\-lang " " \fICODE\fR
+UI language: \fBauto\fR, \fBpt-BR\fR, \fBen-US\fR, \fBes-ES\fR, \fBfr-FR\fR, or \fBde-DE\fR.
+.TP
+.B \-\-gpu
+Force the OpenGL/GLES GPU renderer.
+.TP
+.B \-\-cpu
+Force the CPU softbuffer renderer.
+.TP
+.B \-\-ipc
+Enable the local user-only (0600) Unix domain socket IPC server.
+.TP
+.B \-\-mcp
+Run the built-in Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
+.TP
+.BR \-\-ipc-call " " \fIJSON\fR
+Send a single JSON IPC request to a running ttyphon instance and print the response.
+.TP
+.BR \-\-socket " " \fIPATH\fR
+Explicit IPC socket path for \fB\-\-mcp\fR or \fB\-\-ipc-call\fR.
+.TP
+.BR \-h ", " \-\-help
+Show help and exit.
+.SH KEYBINDINGS
+Shortcuts can be customized under \fB[keybindings]\fR in \fIttyphon.toml\fR:
+.TP
+.B Ctrl+Shift+P
+Open Command Palette
+.TP
+.B Ctrl+,
+Open live Preferences panel
+.TP
+.B Ctrl+Shift+T / Ctrl+Shift+R / Ctrl+Shift+W
+New tab / Rename tab / Close pane
+.TP
+.B Ctrl+Shift+D / Ctrl+Shift+E / Ctrl+Shift+Z
+Split horizontal / Split vertical / Toggle Pane Zoom
+.TP
+.B Ctrl+Alt+Arrows / Ctrl+Alt+0
+Resize active split / Equalize split ratios
+.TP
+.B Ctrl+Shift+F / Ctrl+Shift+PageUp / Ctrl+Shift+PageDown
+Search scrollback / Jump to previous or next OSC 133 prompt
+.SH FILES
+.I ~/.config/ttyphon/ttyphon.toml
+.SH LICENSE
+MIT License.
