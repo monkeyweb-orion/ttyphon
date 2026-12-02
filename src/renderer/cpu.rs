@@ -209,7 +209,10 @@ impl SoftbufferRenderer {
                         PromptStatus::Failed => term.palette.ansi[1],
                         PromptStatus::Running => term.palette.cursor,
                     };
-                    let mh = cell_h.saturating_sub(4).max(2).min(clip_bottom.saturating_sub(cell_y));
+                    let mh = cell_h
+                        .saturating_sub(4)
+                        .max(2)
+                        .min(clip_bottom.saturating_sub(cell_y));
                     Self::fill_rect(
                         buffer,
                         fb_w,
@@ -258,13 +261,8 @@ impl SoftbufferRenderer {
                 }
 
                 let is_selected = term.is_visible_cell_selected(row, col);
-                let search_hit = match_highlight_at(
-                    term,
-                    row,
-                    col,
-                    pane.search_matches,
-                    pane.current_match,
-                );
+                let search_hit =
+                    match_highlight_at(term, row, col, pane.search_matches, pane.current_match);
                 let is_cursor = show_cursor && row == cursor.row && col == cursor.col;
                 let block_cursor_active = is_cursor
                     && cursor_active
@@ -287,11 +285,18 @@ impl SoftbufferRenderer {
                 }
 
                 let bg_u32 = bg_rgb.to_u32();
-                if bg_u32 != default_bg || block_cursor_active || is_selected || search_hit.is_some() {
+                if bg_u32 != default_bg
+                    || block_cursor_active
+                    || is_selected
+                    || search_hit.is_some()
+                {
                     Self::fill_rect(buffer, fb_w, fb_h, cell_x, cell_y, draw_w, draw_h, bg_u32);
                 }
 
-                if col >= skip_ligature_until && cell.ch != ' ' && !cell.flags.contains(CellFlags::HIDDEN) {
+                if col >= skip_ligature_until
+                    && cell.ch != ' '
+                    && !cell.flags.contains(CellFlags::HIDDEN)
+                {
                     let bold = cell.flags.contains(CellFlags::BOLD);
                     let italic = cell.flags.contains(CellFlags::ITALIC);
                     let cluster_text: Option<String> = if cell.extra_id > 0 {
@@ -389,7 +394,8 @@ impl SoftbufferRenderer {
                         .unwrap_or(fg_rgb);
                     let ul_u32 = ul_color.to_u32();
                     let ul_y = (cell_y as i32 + baseline + 2)
-                        .clamp(rect.y as i32, clip_bottom as i32 - 1) as u32;
+                        .clamp(rect.y as i32, clip_bottom as i32 - 1)
+                        as u32;
                     match ul_style {
                         UnderlineStyle::None => {}
                         UnderlineStyle::Single => {
@@ -497,18 +503,51 @@ impl SoftbufferRenderer {
                         match cursor.shape {
                             CursorShape::Block => {
                                 let c_u32 = c.to_u32();
-                                Self::fill_rect(buffer, fb_w, fb_h, cell_x, cell_y, draw_w, 1, c_u32);
-                                Self::fill_rect(buffer, fb_w, fb_h, cell_x, cell_y + draw_h.saturating_sub(1), draw_w, 1, c_u32);
-                                Self::fill_rect(buffer, fb_w, fb_h, cell_x, cell_y, 1, draw_h, c_u32);
-                                Self::fill_rect(buffer, fb_w, fb_h, cell_x + draw_w.saturating_sub(1), cell_y, 1, draw_h, c_u32);
+                                Self::fill_rect(
+                                    buffer, fb_w, fb_h, cell_x, cell_y, draw_w, 1, c_u32,
+                                );
+                                Self::fill_rect(
+                                    buffer,
+                                    fb_w,
+                                    fb_h,
+                                    cell_x,
+                                    cell_y + draw_h.saturating_sub(1),
+                                    draw_w,
+                                    1,
+                                    c_u32,
+                                );
+                                Self::fill_rect(
+                                    buffer, fb_w, fb_h, cell_x, cell_y, 1, draw_h, c_u32,
+                                );
+                                Self::fill_rect(
+                                    buffer,
+                                    fb_w,
+                                    fb_h,
+                                    cell_x + draw_w.saturating_sub(1),
+                                    cell_y,
+                                    1,
+                                    draw_h,
+                                    c_u32,
+                                );
                             }
                             CursorShape::Bar => {
                                 let muted = mix_rgb(term.palette.default_bg, c, 0.55).to_u32();
-                                Self::fill_rect(buffer, fb_w, fb_h, cell_x, cell_y, 1, draw_h, muted);
+                                Self::fill_rect(
+                                    buffer, fb_w, fb_h, cell_x, cell_y, 1, draw_h, muted,
+                                );
                             }
                             CursorShape::Underline => {
                                 let muted = mix_rgb(term.palette.default_bg, c, 0.55).to_u32();
-                                Self::fill_rect(buffer, fb_w, fb_h, cell_x, cell_y + draw_h.saturating_sub(1), draw_w, 1, muted);
+                                Self::fill_rect(
+                                    buffer,
+                                    fb_w,
+                                    fb_h,
+                                    cell_x,
+                                    cell_y + draw_h.saturating_sub(1),
+                                    draw_w,
+                                    1,
+                                    muted,
+                                );
                             }
                         }
                     }
@@ -568,7 +607,11 @@ impl SoftbufferRenderer {
                 if cx0 < clip_right && cy0 < clip_bottom {
                     let cols_needed: u32 = preedit
                         .chars()
-                        .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1).max(1) as u32)
+                        .map(|ch| {
+                            unicode_width::UnicodeWidthChar::width(ch)
+                                .unwrap_or(1)
+                                .max(1) as u32
+                        })
                         .sum();
                     let box_w = (cols_needed * cell_w).min(clip_right.saturating_sub(cx0));
                     let box_h = cell_h.min(clip_bottom.saturating_sub(cy0));
@@ -639,7 +682,16 @@ impl SoftbufferRenderer {
         let active_bg = mix_rgb(palette.default_bg, palette.cursor, 0.22);
         let divider_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.16);
 
-        Self::fill_rect(buffer, fb_w, fb_h, 0, y_offset, fb_w, bar_h, bar_bg.to_u32());
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            0,
+            y_offset,
+            fb_w,
+            bar_h,
+            bar_bg.to_u32(),
+        );
         Self::fill_rect(
             buffer,
             fb_w,
@@ -663,7 +715,16 @@ impl SoftbufferRenderer {
                 tab_w
             };
             if tab.active {
-                Self::fill_rect(buffer, fb_w, fb_h, x0, y_offset, w, bar_h.saturating_sub(1), active_bg.to_u32());
+                Self::fill_rect(
+                    buffer,
+                    fb_w,
+                    fb_h,
+                    x0,
+                    y_offset,
+                    w,
+                    bar_h.saturating_sub(1),
+                    active_bg.to_u32(),
+                );
                 Self::fill_rect(
                     buffer,
                     fb_w,
@@ -676,7 +737,16 @@ impl SoftbufferRenderer {
                 );
             }
             if i > 0 {
-                Self::fill_rect(buffer, fb_w, fb_h, x0, y_offset + 3, 1, bar_h.saturating_sub(6), divider_bg.to_u32());
+                Self::fill_rect(
+                    buffer,
+                    fb_w,
+                    fb_h,
+                    x0,
+                    y_offset + 3,
+                    1,
+                    bar_h.saturating_sub(6),
+                    divider_bg.to_u32(),
+                );
             }
 
             let label = format!(" {}: {} ", i + 1, tab.title);
@@ -730,7 +800,16 @@ impl SoftbufferRenderer {
 
         // Top menu bar
         if menu.bar_height > 0 {
-            Self::fill_rect(buffer, fb_w, fb_h, 0, 0, fb_w, menu.bar_height, bar_bg.to_u32());
+            Self::fill_rect(
+                buffer,
+                fb_w,
+                fb_h,
+                0,
+                0,
+                fb_w,
+                menu.bar_height,
+                bar_bg.to_u32(),
+            );
             Self::fill_rect(
                 buffer,
                 fb_w,
@@ -808,13 +887,40 @@ impl SoftbufferRenderer {
             let dim_fg = Self::dim_rgb(palette.default_fg);
 
             // Soft offset shadow
-            Self::fill_rect(buffer, fb_w, fb_h, r.x + 3, r.y + 3, r.w, r.h, shadow.to_u32());
+            Self::fill_rect(
+                buffer,
+                fb_w,
+                fb_h,
+                r.x + 3,
+                r.y + 3,
+                r.w,
+                r.h,
+                shadow.to_u32(),
+            );
             // Popup background + 1px border
             Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y, r.w, r.h, popup_bg.to_u32());
             Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y, r.w, 1, border_col.to_u32());
-            Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y + r.h.saturating_sub(1), r.w, 1, border_col.to_u32());
+            Self::fill_rect(
+                buffer,
+                fb_w,
+                fb_h,
+                r.x,
+                r.y + r.h.saturating_sub(1),
+                r.w,
+                1,
+                border_col.to_u32(),
+            );
             Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y, 1, r.h, border_col.to_u32());
-            Self::fill_rect(buffer, fb_w, fb_h, r.x + r.w.saturating_sub(1), r.y, 1, r.h, border_col.to_u32());
+            Self::fill_rect(
+                buffer,
+                fb_w,
+                fb_h,
+                r.x + r.w.saturating_sub(1),
+                r.y,
+                1,
+                r.h,
+                border_col.to_u32(),
+            );
 
             for row in &popup.rows {
                 match row.entry {
@@ -871,7 +977,11 @@ impl SoftbufferRenderer {
                                 ty,
                                 row.rect.x + row.rect.w.saturating_sub(4),
                                 shortcut,
-                                if row.hovered { palette.default_fg } else { dim_fg },
+                                if row.hovered {
+                                    palette.default_fg
+                                } else {
+                                    dim_fg
+                                },
                                 false,
                             );
                         }
@@ -902,12 +1012,39 @@ impl SoftbufferRenderer {
         let hairline = mix_rgb(palette.default_bg, palette.default_fg, 0.20);
 
         // Panel shadow, background & border
-        Self::fill_rect(buffer, fb_w, fb_h, r.x + 5, r.y + 5, r.w, r.h, shadow.to_u32());
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            r.x + 5,
+            r.y + 5,
+            r.w,
+            r.h,
+            shadow.to_u32(),
+        );
         Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y, r.w, r.h, panel_bg.to_u32());
 
         let header_h = cell_h + 18;
-        Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y, r.w, header_h, header_bg.to_u32());
-        Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y + header_h, r.w, 1, hairline.to_u32());
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            r.x,
+            r.y,
+            r.w,
+            header_h,
+            header_bg.to_u32(),
+        );
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            r.x,
+            r.y + header_h,
+            r.w,
+            1,
+            hairline.to_u32(),
+        );
         Self::draw_text_line(
             font,
             buffer,
@@ -924,9 +1061,27 @@ impl SoftbufferRenderer {
         // Preference rows
         for row in &prefs.rows {
             if row.selected {
-                Self::fill_rect(buffer, fb_w, fb_h, row.rect.x, row.rect.y, row.rect.w, row.rect.h, row_sel_bg.to_u32());
+                Self::fill_rect(
+                    buffer,
+                    fb_w,
+                    fb_h,
+                    row.rect.x,
+                    row.rect.y,
+                    row.rect.w,
+                    row.rect.h,
+                    row_sel_bg.to_u32(),
+                );
             } else if row.hovered {
-                Self::fill_rect(buffer, fb_w, fb_h, row.rect.x, row.rect.y, row.rect.w, row.rect.h, row_hov_bg.to_u32());
+                Self::fill_rect(
+                    buffer,
+                    fb_w,
+                    fb_h,
+                    row.rect.x,
+                    row.rect.y,
+                    row.rect.w,
+                    row.rect.h,
+                    row_hov_bg.to_u32(),
+                );
             }
 
             let ty = row.rect.y + row.rect.h.saturating_sub(cell_h) / 2;
@@ -944,8 +1099,26 @@ impl SoftbufferRenderer {
             );
 
             // "<" and ">" stepper buttons
-            Self::fill_rect(buffer, fb_w, fb_h, row.left_btn.x, row.left_btn.y, row.left_btn.w, row.left_btn.h, btn_bg.to_u32());
-            Self::fill_rect(buffer, fb_w, fb_h, row.right_btn.x, row.right_btn.y, row.right_btn.w, row.right_btn.h, btn_bg.to_u32());
+            Self::fill_rect(
+                buffer,
+                fb_w,
+                fb_h,
+                row.left_btn.x,
+                row.left_btn.y,
+                row.left_btn.w,
+                row.left_btn.h,
+                btn_bg.to_u32(),
+            );
+            Self::fill_rect(
+                buffer,
+                fb_w,
+                fb_h,
+                row.right_btn.x,
+                row.right_btn.y,
+                row.right_btn.w,
+                row.right_btn.h,
+                btn_bg.to_u32(),
+            );
             Self::draw_text_line(
                 font,
                 buffer,
@@ -974,7 +1147,8 @@ impl SoftbufferRenderer {
             // Centered current value between "<" and ">"
             let val_x0 = row.left_btn.x + row.left_btn.w + 6;
             let val_max = row.right_btn.x.saturating_sub(6);
-            let val_w = (row.value.chars().count() as u32 * cell_w).min(val_max.saturating_sub(val_x0));
+            let val_w =
+                (row.value.chars().count() as u32 * cell_w).min(val_max.saturating_sub(val_x0));
             let val_cx = val_x0 + val_max.saturating_sub(val_x0 + val_w) / 2;
             Self::draw_text_line(
                 font,
@@ -1017,7 +1191,16 @@ impl SoftbufferRenderer {
         } else {
             palette.default_fg
         };
-        Self::fill_rect(buffer, fb_w, fb_h, prefs.save_btn.x, prefs.save_btn.y, prefs.save_btn.w, prefs.save_btn.h, save_bg.to_u32());
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            prefs.save_btn.x,
+            prefs.save_btn.y,
+            prefs.save_btn.w,
+            prefs.save_btn.h,
+            save_bg.to_u32(),
+        );
         let save_label = prefs.save_label;
         let slw = save_label.chars().count() as u32 * cell_w;
         Self::draw_text_line(
@@ -1033,8 +1216,21 @@ impl SoftbufferRenderer {
             true,
         );
 
-        let close_bg = if prefs.close_hovered { row_sel_bg } else { btn_bg };
-        Self::fill_rect(buffer, fb_w, fb_h, prefs.close_btn.x, prefs.close_btn.y, prefs.close_btn.w, prefs.close_btn.h, close_bg.to_u32());
+        let close_bg = if prefs.close_hovered {
+            row_sel_bg
+        } else {
+            btn_bg
+        };
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            prefs.close_btn.x,
+            prefs.close_btn.y,
+            prefs.close_btn.w,
+            prefs.close_btn.h,
+            close_bg.to_u32(),
+        );
         let close_label = prefs.close_label;
         let clw = close_label.chars().count() as u32 * cell_w;
         Self::draw_text_line(
@@ -1052,9 +1248,27 @@ impl SoftbufferRenderer {
 
         // Outer border
         Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y, r.w, 1, border.to_u32());
-        Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y + r.h.saturating_sub(1), r.w, 1, border.to_u32());
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            r.x,
+            r.y + r.h.saturating_sub(1),
+            r.w,
+            1,
+            border.to_u32(),
+        );
         Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y, 1, r.h, border.to_u32());
-        Self::fill_rect(buffer, fb_w, fb_h, r.x + r.w.saturating_sub(1), r.y, 1, r.h, border.to_u32());
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            r.x + r.w.saturating_sub(1),
+            r.y,
+            1,
+            r.h,
+            border.to_u32(),
+        );
     }
 
     fn render_search_overlay(
@@ -1075,9 +1289,27 @@ impl SoftbufferRenderer {
         let border = palette.cursor;
         Self::fill_rect(buffer, fb_w, fb_h, x0, y0, bar_w, bar_h, bg.to_u32());
         Self::fill_rect(buffer, fb_w, fb_h, x0, y0, bar_w, 1, border.to_u32());
-        Self::fill_rect(buffer, fb_w, fb_h, x0, y0 + bar_h - 1, bar_w, 1, border.to_u32());
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            x0,
+            y0 + bar_h - 1,
+            bar_w,
+            1,
+            border.to_u32(),
+        );
         Self::fill_rect(buffer, fb_w, fb_h, x0, y0, 1, bar_h, border.to_u32());
-        Self::fill_rect(buffer, fb_w, fb_h, x0 + bar_w - 1, y0, 1, bar_h, border.to_u32());
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            x0 + bar_w - 1,
+            y0,
+            1,
+            bar_h,
+            border.to_u32(),
+        );
 
         let count_str = if search.total_matches == 0 {
             if search.query.is_empty() {
@@ -1134,7 +1366,16 @@ impl SoftbufferRenderer {
         );
 
         let ir = pal.input_rect;
-        Self::fill_rect(buffer, fb_w, fb_h, ir.x, ir.y, ir.w, ir.h, input_bg.to_u32());
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            ir.x,
+            ir.y,
+            ir.w,
+            ir.h,
+            input_bg.to_u32(),
+        );
         let prompt_line = format!("> {}_", pal.query);
         Self::draw_text_line(
             font,
@@ -1151,9 +1392,27 @@ impl SoftbufferRenderer {
 
         for row in &pal.rows {
             if row.selected {
-                Self::fill_rect(buffer, fb_w, fb_h, row.rect.x, row.rect.y, row.rect.w, row.rect.h, sel_bg.to_u32());
+                Self::fill_rect(
+                    buffer,
+                    fb_w,
+                    fb_h,
+                    row.rect.x,
+                    row.rect.y,
+                    row.rect.w,
+                    row.rect.h,
+                    sel_bg.to_u32(),
+                );
             } else if row.hovered {
-                Self::fill_rect(buffer, fb_w, fb_h, row.rect.x, row.rect.y, row.rect.w, row.rect.h, hov_bg.to_u32());
+                Self::fill_rect(
+                    buffer,
+                    fb_w,
+                    fb_h,
+                    row.rect.x,
+                    row.rect.y,
+                    row.rect.w,
+                    row.rect.h,
+                    hov_bg.to_u32(),
+                );
             }
             let ty = row.rect.y + row.rect.h.saturating_sub(cell_h) / 2;
             let sc_w = row.shortcut.chars().count() as u32 * cell_w;
@@ -1187,9 +1446,27 @@ impl SoftbufferRenderer {
         }
 
         Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y, r.w, 1, border.to_u32());
-        Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y + r.h.saturating_sub(1), r.w, 1, border.to_u32());
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            r.x,
+            r.y + r.h.saturating_sub(1),
+            r.w,
+            1,
+            border.to_u32(),
+        );
         Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y, 1, r.h, border.to_u32());
-        Self::fill_rect(buffer, fb_w, fb_h, r.x + r.w.saturating_sub(1), r.y, 1, r.h, border.to_u32());
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            r.x + r.w.saturating_sub(1),
+            r.y,
+            1,
+            r.h,
+            border.to_u32(),
+        );
     }
 
     fn render_confirm_dialog(
@@ -1244,7 +1521,16 @@ impl SoftbufferRenderer {
         } else {
             palette.default_fg
         };
-        Self::fill_rect(buffer, fb_w, fb_h, dlg.allow_btn.x, dlg.allow_btn.y, dlg.allow_btn.w, dlg.allow_btn.h, allow_bg.to_u32());
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            dlg.allow_btn.x,
+            dlg.allow_btn.y,
+            dlg.allow_btn.w,
+            dlg.allow_btn.h,
+            allow_bg.to_u32(),
+        );
         let aw = dlg.allow_label.chars().count() as u32 * cell_w;
         Self::draw_text_line(
             font,
@@ -1264,7 +1550,16 @@ impl SoftbufferRenderer {
         } else {
             btn_bg
         };
-        Self::fill_rect(buffer, fb_w, fb_h, dlg.deny_btn.x, dlg.deny_btn.y, dlg.deny_btn.w, dlg.deny_btn.h, deny_bg.to_u32());
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            dlg.deny_btn.x,
+            dlg.deny_btn.y,
+            dlg.deny_btn.w,
+            dlg.deny_btn.h,
+            deny_bg.to_u32(),
+        );
         let dw = dlg.deny_label.chars().count() as u32 * cell_w;
         Self::draw_text_line(
             font,
@@ -1280,9 +1575,27 @@ impl SoftbufferRenderer {
         );
 
         Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y, r.w, 1, border.to_u32());
-        Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y + r.h.saturating_sub(1), r.w, 1, border.to_u32());
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            r.x,
+            r.y + r.h.saturating_sub(1),
+            r.w,
+            1,
+            border.to_u32(),
+        );
         Self::fill_rect(buffer, fb_w, fb_h, r.x, r.y, 1, r.h, border.to_u32());
-        Self::fill_rect(buffer, fb_w, fb_h, r.x + r.w.saturating_sub(1), r.y, 1, r.h, border.to_u32());
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            r.x + r.w.saturating_sub(1),
+            r.y,
+            1,
+            r.h,
+            border.to_u32(),
+        );
     }
 
     fn render_rename_tab(
@@ -1303,9 +1616,27 @@ impl SoftbufferRenderer {
         let border = palette.cursor;
         Self::fill_rect(buffer, fb_w, fb_h, x0, y0, bar_w, bar_h, bg.to_u32());
         Self::fill_rect(buffer, fb_w, fb_h, x0, y0, bar_w, 1, border.to_u32());
-        Self::fill_rect(buffer, fb_w, fb_h, x0, y0 + bar_h - 1, bar_w, 1, border.to_u32());
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            x0,
+            y0 + bar_h - 1,
+            bar_w,
+            1,
+            border.to_u32(),
+        );
         Self::fill_rect(buffer, fb_w, fb_h, x0, y0, 1, bar_h, border.to_u32());
-        Self::fill_rect(buffer, fb_w, fb_h, x0 + bar_w - 1, y0, 1, bar_h, border.to_u32());
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            x0 + bar_w - 1,
+            y0,
+            1,
+            bar_h,
+            border.to_u32(),
+        );
 
         let text = format!("{}: {}_", rename.prompt, rename.value);
         Self::draw_text_line(
@@ -1398,9 +1729,19 @@ impl Renderer for SoftbufferRenderer {
         }
 
         // Draw split dividers
-        let divider_color = mix_rgb(frame.palette.default_bg, frame.palette.default_fg, 0.22).to_u32();
+        let divider_color =
+            mix_rgb(frame.palette.default_bg, frame.palette.default_fg, 0.22).to_u32();
         for div in frame.dividers {
-            Self::fill_rect(&mut buffer, fb_w, fb_h, div.x, div.y, div.w, div.h, divider_color);
+            Self::fill_rect(
+                &mut buffer,
+                fb_w,
+                fb_h,
+                div.x,
+                div.y,
+                div.w,
+                div.h,
+                divider_color,
+            );
         }
 
         // Subtle top accent bar on focused pane when multiple panes are open or pane is zoomed
@@ -1431,7 +1772,14 @@ impl Renderer for SoftbufferRenderer {
         );
 
         if let Some(ref search) = frame.search {
-            Self::render_search_overlay(&mut self.font, &mut buffer, fb_w, fb_h, search, frame.palette);
+            Self::render_search_overlay(
+                &mut self.font,
+                &mut buffer,
+                fb_w,
+                fb_h,
+                search,
+                frame.palette,
+            );
         }
 
         if let Some(menu) = frame.menu {
@@ -1439,19 +1787,47 @@ impl Renderer for SoftbufferRenderer {
         }
 
         if let Some(prefs) = frame.preferences {
-            Self::render_preferences(&mut self.font, &mut buffer, fb_w, fb_h, prefs, frame.palette);
+            Self::render_preferences(
+                &mut self.font,
+                &mut buffer,
+                fb_w,
+                fb_h,
+                prefs,
+                frame.palette,
+            );
         }
 
         if let Some(pal) = frame.command_palette {
-            Self::render_command_palette(&mut self.font, &mut buffer, fb_w, fb_h, pal, frame.palette);
+            Self::render_command_palette(
+                &mut self.font,
+                &mut buffer,
+                fb_w,
+                fb_h,
+                pal,
+                frame.palette,
+            );
         }
 
         if let Some(ref rename) = frame.rename_tab {
-            Self::render_rename_tab(&mut self.font, &mut buffer, fb_w, fb_h, rename, frame.palette);
+            Self::render_rename_tab(
+                &mut self.font,
+                &mut buffer,
+                fb_w,
+                fb_h,
+                rename,
+                frame.palette,
+            );
         }
 
         if let Some(dlg) = frame.confirm_dialog {
-            Self::render_confirm_dialog(&mut self.font, &mut buffer, fb_w, fb_h, dlg, frame.palette);
+            Self::render_confirm_dialog(
+                &mut self.font,
+                &mut buffer,
+                fb_w,
+                fb_h,
+                dlg,
+                frame.palette,
+            );
         }
 
         buffer

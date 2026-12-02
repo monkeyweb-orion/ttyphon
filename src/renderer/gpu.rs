@@ -230,7 +230,9 @@ impl GpuRenderer {
                 Err(_) => {
                     let ctx = gl_display
                         .create_context(&gl_config, &gles_attrs)
-                        .map_err(|e| format!("Failed to create OpenGL 3.3 / GLES 3.0 context: {e}"))?;
+                        .map_err(|e| {
+                            format!("Failed to create OpenGL 3.3 / GLES 3.0 context: {e}")
+                        })?;
                     (ctx, true)
                 }
             }
@@ -254,7 +256,8 @@ impl GpuRenderer {
             .make_current(&gl_surface)
             .map_err(|e| format!("Failed to make GL context current: {e}"))?;
 
-        let _ = gl_surface.set_swap_interval(&gl_context, SwapInterval::Wait(NonZeroU32::new(1).unwrap()));
+        let _ = gl_surface
+            .set_swap_interval(&gl_context, SwapInterval::Wait(NonZeroU32::new(1).unwrap()));
 
         let gl = unsafe {
             glow::Context::from_loader_function_cstr(|name| gl_display.get_proc_address(name))
@@ -396,10 +399,26 @@ impl GpuRenderer {
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(atlas_tex));
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::NEAREST as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::NEAREST as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            glow::CLAMP_TO_EDGE as i32,
+        );
 
         gl.enable(glow::BLEND);
         // Premultiplied-alpha Porter-Duff SRC_OVER: keeps anti-aliased text crisp on transparent backgrounds
@@ -587,7 +606,9 @@ impl GpuRenderer {
         bold: bool,
         italic: bool,
     ) -> crate::renderer::atlas::AtlasEntry {
-        let (entry, upload) = self.atlas.get_or_pack_str(&mut self.font, text, bold, italic);
+        let (entry, upload) = self
+            .atlas
+            .get_or_pack_str(&mut self.font, text, bold, italic);
         if self.atlas.needs_full_clear {
             self.clear_atlas_texture();
         }
@@ -613,10 +634,26 @@ impl GpuRenderer {
             self.gl.active_texture(glow::TEXTURE0);
             self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
             self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
             self.gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
@@ -634,7 +671,15 @@ impl GpuRenderer {
         }
     }
 
-    fn push_overlay_text(&mut self, x_start: u32, y_top: u32, max_x: u32, text: &str, fg: Rgb, bold: bool) {
+    fn push_overlay_text(
+        &mut self,
+        x_start: u32,
+        y_top: u32,
+        max_x: u32,
+        text: &str,
+        fg: Rgb,
+        bold: bool,
+    ) {
         let (cell_w, _) = self.font.cell_size();
         let baseline = self.font.baseline();
         let color = Self::rgb_to_f32(fg);
@@ -691,7 +736,10 @@ impl GpuRenderer {
                         PromptStatus::Failed => term.palette.ansi[1],
                         PromptStatus::Running => term.palette.cursor,
                     };
-                    let mh = cell_h.saturating_sub(4).max(2).min(clip_bottom.saturating_sub(cell_y));
+                    let mh = cell_h
+                        .saturating_sub(4)
+                        .max(2)
+                        .min(clip_bottom.saturating_sub(cell_y));
                     Self::push_rect(
                         &mut self.fg_instances,
                         (rect.x + 1) as f32,
@@ -739,17 +787,14 @@ impl GpuRenderer {
                 }
 
                 let is_selected = term.is_visible_cell_selected(row, col);
-                let search_hit = match_highlight_at(
-                    term,
-                    row,
-                    col,
-                    pane.search_matches,
-                    pane.current_match,
-                );
+                let search_hit =
+                    match_highlight_at(term, row, col, pane.search_matches, pane.current_match);
                 let is_cursor = show_cursor && row == cursor.row && col == cursor.col;
                 let cursor_active = pane.focused && pane.window_focused;
-                let block_cursor_active =
-                    is_cursor && cursor_active && pane.cursor_visible_phase && cursor.shape == CursorShape::Block;
+                let block_cursor_active = is_cursor
+                    && cursor_active
+                    && pane.cursor_visible_phase
+                    && cursor.shape == CursorShape::Block;
 
                 if block_cursor_active {
                     bg_rgb = term.palette.cursor;
@@ -784,7 +829,10 @@ impl GpuRenderer {
 
                 let fg_color = Self::rgb_to_f32(fg_rgb);
 
-                if col >= skip_ligature_until && cell.ch != ' ' && !cell.flags.contains(CellFlags::HIDDEN) {
+                if col >= skip_ligature_until
+                    && cell.ch != ' '
+                    && !cell.flags.contains(CellFlags::HIDDEN)
+                {
                     let bold = cell.flags.contains(CellFlags::BOLD);
                     let italic = cell.flags.contains(CellFlags::ITALIC);
                     let entry = if cell.extra_id > 0 {
@@ -865,7 +913,8 @@ impl GpuRenderer {
                         .map(|c| term.palette.resolve(c))
                         .unwrap_or(fg_rgb);
                     let ul_y = (cell_y as i32 + baseline + 2)
-                        .clamp(rect.y as i32, clip_bottom as i32 - 1) as u32;
+                        .clamp(rect.y as i32, clip_bottom as i32 - 1)
+                        as u32;
                     match ul_style {
                         UnderlineStyle::None => {}
                         UnderlineStyle::Single => {
@@ -933,7 +982,8 @@ impl GpuRenderer {
                             );
                             if is_wide && draw_w > cell_w {
                                 let second_x = cell_x + cell_w;
-                                let second_w = dash_w.min((cell_x + draw_w).saturating_sub(second_x));
+                                let second_w =
+                                    dash_w.min((cell_x + draw_w).saturating_sub(second_x));
                                 Self::push_rect(
                                     &mut self.fg_instances,
                                     second_x as f32,
@@ -979,7 +1029,15 @@ impl GpuRenderer {
 
                 if cell.flags.contains(CellFlags::STRIKETHROUGH) {
                     let st_y = (cell_y + cell_h / 2).min(clip_bottom.saturating_sub(1));
-                    Self::push_rect(&mut self.fg_instances, cell_x as f32, st_y as f32, draw_w as f32, 1.0, solid_uv, fg_rgb);
+                    Self::push_rect(
+                        &mut self.fg_instances,
+                        cell_x as f32,
+                        st_y as f32,
+                        draw_w as f32,
+                        1.0,
+                        solid_uv,
+                        fg_rgb,
+                    );
                 }
 
                 // Foreground cursor geometry (Bar / Underline when active; outline/dimmed when unfocused)
@@ -1019,18 +1077,66 @@ impl GpuRenderer {
                         let c = term.palette.cursor;
                         match cursor.shape {
                             CursorShape::Block => {
-                                Self::push_rect(&mut self.fg_instances, cell_x as f32, cell_y as f32, draw_w as f32, 1.0, solid_uv, c);
-                                Self::push_rect(&mut self.fg_instances, cell_x as f32, (cell_y + draw_h.saturating_sub(1)) as f32, draw_w as f32, 1.0, solid_uv, c);
-                                Self::push_rect(&mut self.fg_instances, cell_x as f32, cell_y as f32, 1.0, draw_h as f32, solid_uv, c);
-                                Self::push_rect(&mut self.fg_instances, (cell_x + draw_w.saturating_sub(1)) as f32, cell_y as f32, 1.0, draw_h as f32, solid_uv, c);
+                                Self::push_rect(
+                                    &mut self.fg_instances,
+                                    cell_x as f32,
+                                    cell_y as f32,
+                                    draw_w as f32,
+                                    1.0,
+                                    solid_uv,
+                                    c,
+                                );
+                                Self::push_rect(
+                                    &mut self.fg_instances,
+                                    cell_x as f32,
+                                    (cell_y + draw_h.saturating_sub(1)) as f32,
+                                    draw_w as f32,
+                                    1.0,
+                                    solid_uv,
+                                    c,
+                                );
+                                Self::push_rect(
+                                    &mut self.fg_instances,
+                                    cell_x as f32,
+                                    cell_y as f32,
+                                    1.0,
+                                    draw_h as f32,
+                                    solid_uv,
+                                    c,
+                                );
+                                Self::push_rect(
+                                    &mut self.fg_instances,
+                                    (cell_x + draw_w.saturating_sub(1)) as f32,
+                                    cell_y as f32,
+                                    1.0,
+                                    draw_h as f32,
+                                    solid_uv,
+                                    c,
+                                );
                             }
                             CursorShape::Bar => {
                                 let muted = mix_rgb(term.palette.default_bg, c, 0.55);
-                                Self::push_rect(&mut self.fg_instances, cell_x as f32, cell_y as f32, 1.0, draw_h as f32, solid_uv, muted);
+                                Self::push_rect(
+                                    &mut self.fg_instances,
+                                    cell_x as f32,
+                                    cell_y as f32,
+                                    1.0,
+                                    draw_h as f32,
+                                    solid_uv,
+                                    muted,
+                                );
                             }
                             CursorShape::Underline => {
                                 let muted = mix_rgb(term.palette.default_bg, c, 0.55);
-                                Self::push_rect(&mut self.fg_instances, cell_x as f32, (cell_y + draw_h.saturating_sub(1)) as f32, draw_w as f32, 1.0, solid_uv, muted);
+                                Self::push_rect(
+                                    &mut self.fg_instances,
+                                    cell_x as f32,
+                                    (cell_y + draw_h.saturating_sub(1)) as f32,
+                                    draw_w as f32,
+                                    1.0,
+                                    solid_uv,
+                                    muted,
+                                );
                             }
                         }
                     }
@@ -1046,7 +1152,9 @@ impl GpuRenderer {
                 if p.abs_row + p.rows <= vis_start || p.abs_row >= vis_end {
                     continue;
                 }
-                let Some(tex) = self.get_or_upload_image_texture(p.image_id, p.pixel_w, p.pixel_h, &p.rgba) else {
+                let Some(tex) =
+                    self.get_or_upload_image_texture(p.image_id, p.pixel_w, p.pixel_h, &p.rgba)
+                else {
                     continue;
                 };
                 let full_x = rect.x + self.padding_x + (p.col as u32) * cell_w;
@@ -1089,7 +1197,11 @@ impl GpuRenderer {
                 if cx0 < clip_right && cy0 < clip_bottom {
                     let cols_needed: u32 = preedit
                         .chars()
-                        .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1).max(1) as u32)
+                        .map(|ch| {
+                            unicode_width::UnicodeWidthChar::width(ch)
+                                .unwrap_or(1)
+                                .max(1) as u32
+                        })
                         .sum();
                     let box_w = (cols_needed * cell_w).min(clip_right.saturating_sub(cx0));
                     let box_h = cell_h.min(clip_bottom.saturating_sub(cy0));
@@ -1115,7 +1227,10 @@ impl GpuRenderer {
                     let pre_fg = Self::rgb_to_f32(term.palette.default_fg);
                     let mut x = cx0;
                     for ch in preedit.chars() {
-                        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1).max(1) as u32 * cell_w;
+                        let cw = unicode_width::UnicodeWidthChar::width(ch)
+                            .unwrap_or(1)
+                            .max(1) as u32
+                            * cell_w;
                         if x + cell_w > clip_right {
                             break;
                         }
@@ -1124,7 +1239,11 @@ impl GpuRenderer {
                             if entry.width > 0 && entry.height > 0 {
                                 let gx0 = x as i32 + entry.left;
                                 let gy0 = cy0 as i32 + baseline - entry.top;
-                                let tint = if entry.is_color { [1.0, 1.0, 1.0, 1.0] } else { pre_fg };
+                                let tint = if entry.is_color {
+                                    [1.0, 1.0, 1.0, 1.0]
+                                } else {
+                                    pre_fg
+                                };
                                 self.fg_instances.push(QuadInstance {
                                     pos: [gx0 as f32, gy0 as f32],
                                     size: [entry.width as f32, entry.height as f32],
@@ -1176,9 +1295,27 @@ impl GpuRenderer {
         let active_bg = mix_rgb(palette.default_bg, palette.cursor, 0.22);
         let divider_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.16);
 
-        Self::push_rect_premul(&mut self.chrome_bg_instances, 0.0, y_offset as f32, fb_w as f32, bar_h as f32, solid_uv, bar_bg, bar_alpha);
+        Self::push_rect_premul(
+            &mut self.chrome_bg_instances,
+            0.0,
+            y_offset as f32,
+            fb_w as f32,
+            bar_h as f32,
+            solid_uv,
+            bar_bg,
+            bar_alpha,
+        );
         if bar_alpha > 0.0 {
-            Self::push_rect_premul(&mut self.chrome_bg_instances, 0.0, (y_offset + bar_h.saturating_sub(1)) as f32, fb_w as f32, 1.0, solid_uv, divider_bg, bar_alpha);
+            Self::push_rect_premul(
+                &mut self.chrome_bg_instances,
+                0.0,
+                (y_offset + bar_h.saturating_sub(1)) as f32,
+                fb_w as f32,
+                1.0,
+                solid_uv,
+                divider_bg,
+                bar_alpha,
+            );
         }
 
         let tab_w = (fb_w / tabs.len() as u32).max(1);
@@ -1198,11 +1335,37 @@ impl GpuRenderer {
                 } else {
                     0.0
                 };
-                Self::push_rect_premul(&mut self.chrome_bg_instances, x0 as f32, y_offset as f32, w as f32, bar_h.saturating_sub(1) as f32, solid_uv, active_bg, active_alpha);
-                Self::push_rect(&mut self.overlay_instances, x0 as f32, (y_offset + bar_h.saturating_sub(2)) as f32, w as f32, 2.0, solid_uv, palette.cursor);
+                Self::push_rect_premul(
+                    &mut self.chrome_bg_instances,
+                    x0 as f32,
+                    y_offset as f32,
+                    w as f32,
+                    bar_h.saturating_sub(1) as f32,
+                    solid_uv,
+                    active_bg,
+                    active_alpha,
+                );
+                Self::push_rect(
+                    &mut self.overlay_instances,
+                    x0 as f32,
+                    (y_offset + bar_h.saturating_sub(2)) as f32,
+                    w as f32,
+                    2.0,
+                    solid_uv,
+                    palette.cursor,
+                );
             }
             if i > 0 && bar_alpha > 0.0 {
-                Self::push_rect_premul(&mut self.chrome_bg_instances, x0 as f32, (y_offset + 3) as f32, 1.0, bar_h.saturating_sub(6) as f32, solid_uv, divider_bg, bar_alpha);
+                Self::push_rect_premul(
+                    &mut self.chrome_bg_instances,
+                    x0 as f32,
+                    (y_offset + 3) as f32,
+                    1.0,
+                    bar_h.saturating_sub(6) as f32,
+                    solid_uv,
+                    divider_bg,
+                    bar_alpha,
+                );
             }
 
             let label = format!(" {}: {} ", i + 1, tab.title);
@@ -1225,7 +1388,14 @@ impl GpuRenderer {
                 );
                 text_x = x0 + 13;
             }
-            self.push_overlay_text(text_x, text_y, x0 + w.saturating_sub(6), &label, fg, tab.active);
+            self.push_overlay_text(
+                text_x,
+                text_y,
+                x0 + w.saturating_sub(6),
+                &label,
+                fg,
+                tab.active,
+            );
         }
     }
 
@@ -1243,9 +1413,27 @@ impl GpuRenderer {
         let border_col = mix_rgb(palette.default_bg, palette.default_fg, 0.22);
 
         if menu.bar_height > 0 {
-            Self::push_rect_premul(&mut self.chrome_bg_instances, 0.0, 0.0, fb_w as f32, menu.bar_height as f32, solid_uv, bar_bg, bar_alpha);
+            Self::push_rect_premul(
+                &mut self.chrome_bg_instances,
+                0.0,
+                0.0,
+                fb_w as f32,
+                menu.bar_height as f32,
+                solid_uv,
+                bar_bg,
+                bar_alpha,
+            );
             if bar_alpha > 0.0 {
-                Self::push_rect_premul(&mut self.chrome_bg_instances, 0.0, menu.bar_height.saturating_sub(1) as f32, fb_w as f32, 1.0, solid_uv, border_col, bar_alpha);
+                Self::push_rect_premul(
+                    &mut self.chrome_bg_instances,
+                    0.0,
+                    menu.bar_height.saturating_sub(1) as f32,
+                    fb_w as f32,
+                    1.0,
+                    solid_uv,
+                    border_col,
+                    bar_alpha,
+                );
             }
 
             let text_y = menu.bar_height.saturating_sub(cell_h) / 2;
@@ -1295,12 +1483,60 @@ impl GpuRenderer {
             let sep_col = mix_rgb(palette.default_bg, palette.default_fg, 0.20);
             let dim_fg = Self::dim_rgb(palette.default_fg);
 
-            Self::push_rect(&mut self.overlay_instances, (r.x + 3) as f32, (r.y + 3) as f32, r.w as f32, r.h as f32, solid_uv, shadow);
-            Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, r.w as f32, r.h as f32, solid_uv, popup_bg);
-            Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, r.w as f32, 1.0, solid_uv, border_col);
-            Self::push_rect(&mut self.overlay_instances, r.x as f32, (r.y + r.h.saturating_sub(1)) as f32, r.w as f32, 1.0, solid_uv, border_col);
-            Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, 1.0, r.h as f32, solid_uv, border_col);
-            Self::push_rect(&mut self.overlay_instances, (r.x + r.w.saturating_sub(1)) as f32, r.y as f32, 1.0, r.h as f32, solid_uv, border_col);
+            Self::push_rect(
+                &mut self.overlay_instances,
+                (r.x + 3) as f32,
+                (r.y + 3) as f32,
+                r.w as f32,
+                r.h as f32,
+                solid_uv,
+                shadow,
+            );
+            Self::push_rect(
+                &mut self.overlay_instances,
+                r.x as f32,
+                r.y as f32,
+                r.w as f32,
+                r.h as f32,
+                solid_uv,
+                popup_bg,
+            );
+            Self::push_rect(
+                &mut self.overlay_instances,
+                r.x as f32,
+                r.y as f32,
+                r.w as f32,
+                1.0,
+                solid_uv,
+                border_col,
+            );
+            Self::push_rect(
+                &mut self.overlay_instances,
+                r.x as f32,
+                (r.y + r.h.saturating_sub(1)) as f32,
+                r.w as f32,
+                1.0,
+                solid_uv,
+                border_col,
+            );
+            Self::push_rect(
+                &mut self.overlay_instances,
+                r.x as f32,
+                r.y as f32,
+                1.0,
+                r.h as f32,
+                solid_uv,
+                border_col,
+            );
+            Self::push_rect(
+                &mut self.overlay_instances,
+                (r.x + r.w.saturating_sub(1)) as f32,
+                r.y as f32,
+                1.0,
+                r.h as f32,
+                solid_uv,
+                border_col,
+            );
 
             for row in &popup.rows {
                 match row.entry {
@@ -1347,7 +1583,11 @@ impl GpuRenderer {
                                 ty,
                                 row.rect.x + row.rect.w.saturating_sub(4),
                                 shortcut,
-                                if row.hovered { palette.default_fg } else { dim_fg },
+                                if row.hovered {
+                                    palette.default_fg
+                                } else {
+                                    dim_fg
+                                },
                                 false,
                             );
                         }
@@ -1374,12 +1614,44 @@ impl GpuRenderer {
         let border = palette.cursor;
         let hairline = mix_rgb(palette.default_bg, palette.default_fg, 0.20);
 
-        Self::push_rect(&mut self.overlay_instances, (r.x + 5) as f32, (r.y + 5) as f32, r.w as f32, r.h as f32, solid_uv, shadow);
-        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, r.w as f32, r.h as f32, solid_uv, panel_bg);
+        Self::push_rect(
+            &mut self.overlay_instances,
+            (r.x + 5) as f32,
+            (r.y + 5) as f32,
+            r.w as f32,
+            r.h as f32,
+            solid_uv,
+            shadow,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            r.x as f32,
+            r.y as f32,
+            r.w as f32,
+            r.h as f32,
+            solid_uv,
+            panel_bg,
+        );
 
         let header_h = cell_h + 18;
-        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, r.w as f32, header_h as f32, solid_uv, header_bg);
-        Self::push_rect(&mut self.overlay_instances, r.x as f32, (r.y + header_h) as f32, r.w as f32, 1.0, solid_uv, hairline);
+        Self::push_rect(
+            &mut self.overlay_instances,
+            r.x as f32,
+            r.y as f32,
+            r.w as f32,
+            header_h as f32,
+            solid_uv,
+            header_bg,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            r.x as f32,
+            (r.y + header_h) as f32,
+            r.w as f32,
+            1.0,
+            solid_uv,
+            hairline,
+        );
         self.push_overlay_text(
             r.x + 14,
             r.y + header_h.saturating_sub(cell_h) / 2,
@@ -1391,9 +1663,25 @@ impl GpuRenderer {
 
         for row in &prefs.rows {
             if row.selected {
-                Self::push_rect(&mut self.overlay_instances, row.rect.x as f32, row.rect.y as f32, row.rect.w as f32, row.rect.h as f32, solid_uv, row_sel_bg);
+                Self::push_rect(
+                    &mut self.overlay_instances,
+                    row.rect.x as f32,
+                    row.rect.y as f32,
+                    row.rect.w as f32,
+                    row.rect.h as f32,
+                    solid_uv,
+                    row_sel_bg,
+                );
             } else if row.hovered {
-                Self::push_rect(&mut self.overlay_instances, row.rect.x as f32, row.rect.y as f32, row.rect.w as f32, row.rect.h as f32, solid_uv, row_hov_bg);
+                Self::push_rect(
+                    &mut self.overlay_instances,
+                    row.rect.x as f32,
+                    row.rect.y as f32,
+                    row.rect.w as f32,
+                    row.rect.h as f32,
+                    solid_uv,
+                    row_hov_bg,
+                );
             }
 
             let ty = row.rect.y + row.rect.h.saturating_sub(cell_h) / 2;
@@ -1406,8 +1694,24 @@ impl GpuRenderer {
                 row.selected,
             );
 
-            Self::push_rect(&mut self.overlay_instances, row.left_btn.x as f32, row.left_btn.y as f32, row.left_btn.w as f32, row.left_btn.h as f32, solid_uv, btn_bg);
-            Self::push_rect(&mut self.overlay_instances, row.right_btn.x as f32, row.right_btn.y as f32, row.right_btn.w as f32, row.right_btn.h as f32, solid_uv, btn_bg);
+            Self::push_rect(
+                &mut self.overlay_instances,
+                row.left_btn.x as f32,
+                row.left_btn.y as f32,
+                row.left_btn.w as f32,
+                row.left_btn.h as f32,
+                solid_uv,
+                btn_bg,
+            );
+            Self::push_rect(
+                &mut self.overlay_instances,
+                row.right_btn.x as f32,
+                row.right_btn.y as f32,
+                row.right_btn.w as f32,
+                row.right_btn.h as f32,
+                solid_uv,
+                btn_bg,
+            );
             self.push_overlay_text(
                 row.left_btn.x + row.left_btn.w.saturating_sub(cell_w) / 2,
                 ty,
@@ -1427,9 +1731,17 @@ impl GpuRenderer {
 
             let val_x0 = row.left_btn.x + row.left_btn.w + 6;
             let val_max = row.right_btn.x.saturating_sub(6);
-            let val_w = (row.value.chars().count() as u32 * cell_w).min(val_max.saturating_sub(val_x0));
+            let val_w =
+                (row.value.chars().count() as u32 * cell_w).min(val_max.saturating_sub(val_x0));
             let val_cx = val_x0 + val_max.saturating_sub(val_x0 + val_w) / 2;
-            self.push_overlay_text(val_cx, ty, val_max, &row.value, palette.cursor, row.selected);
+            self.push_overlay_text(
+                val_cx,
+                ty,
+                val_max,
+                &row.value,
+                palette.cursor,
+                row.selected,
+            );
         }
 
         if let Some(ref msg) = prefs.status_msg {
@@ -1454,7 +1766,15 @@ impl GpuRenderer {
         } else {
             palette.default_fg
         };
-        Self::push_rect(&mut self.overlay_instances, prefs.save_btn.x as f32, prefs.save_btn.y as f32, prefs.save_btn.w as f32, prefs.save_btn.h as f32, solid_uv, save_bg);
+        Self::push_rect(
+            &mut self.overlay_instances,
+            prefs.save_btn.x as f32,
+            prefs.save_btn.y as f32,
+            prefs.save_btn.w as f32,
+            prefs.save_btn.h as f32,
+            solid_uv,
+            save_bg,
+        );
         let save_label = prefs.save_label;
         let slw = save_label.chars().count() as u32 * cell_w;
         self.push_overlay_text(
@@ -1466,8 +1786,20 @@ impl GpuRenderer {
             true,
         );
 
-        let close_bg = if prefs.close_hovered { row_sel_bg } else { btn_bg };
-        Self::push_rect(&mut self.overlay_instances, prefs.close_btn.x as f32, prefs.close_btn.y as f32, prefs.close_btn.w as f32, prefs.close_btn.h as f32, solid_uv, close_bg);
+        let close_bg = if prefs.close_hovered {
+            row_sel_bg
+        } else {
+            btn_bg
+        };
+        Self::push_rect(
+            &mut self.overlay_instances,
+            prefs.close_btn.x as f32,
+            prefs.close_btn.y as f32,
+            prefs.close_btn.w as f32,
+            prefs.close_btn.h as f32,
+            solid_uv,
+            close_bg,
+        );
         let close_label = prefs.close_label;
         let clw = close_label.chars().count() as u32 * cell_w;
         self.push_overlay_text(
@@ -1479,10 +1811,42 @@ impl GpuRenderer {
             false,
         );
 
-        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, r.w as f32, 1.0, solid_uv, border);
-        Self::push_rect(&mut self.overlay_instances, r.x as f32, (r.y + r.h.saturating_sub(1)) as f32, r.w as f32, 1.0, solid_uv, border);
-        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, 1.0, r.h as f32, solid_uv, border);
-        Self::push_rect(&mut self.overlay_instances, (r.x + r.w.saturating_sub(1)) as f32, r.y as f32, 1.0, r.h as f32, solid_uv, border);
+        Self::push_rect(
+            &mut self.overlay_instances,
+            r.x as f32,
+            r.y as f32,
+            r.w as f32,
+            1.0,
+            solid_uv,
+            border,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            r.x as f32,
+            (r.y + r.h.saturating_sub(1)) as f32,
+            r.w as f32,
+            1.0,
+            solid_uv,
+            border,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            r.x as f32,
+            r.y as f32,
+            1.0,
+            r.h as f32,
+            solid_uv,
+            border,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            (r.x + r.w.saturating_sub(1)) as f32,
+            r.y as f32,
+            1.0,
+            r.h as f32,
+            solid_uv,
+            border,
+        );
     }
 
     fn enqueue_search_overlay(
@@ -1499,11 +1863,51 @@ impl GpuRenderer {
 
         let bg = mix_rgb(palette.default_bg, palette.default_fg, 0.12);
         let border = palette.cursor;
-        Self::push_rect(&mut self.overlay_instances, x0 as f32, y0 as f32, bar_w as f32, bar_h as f32, solid_uv, bg);
-        Self::push_rect(&mut self.overlay_instances, x0 as f32, y0 as f32, bar_w as f32, 1.0, solid_uv, border);
-        Self::push_rect(&mut self.overlay_instances, x0 as f32, (y0 + bar_h - 1) as f32, bar_w as f32, 1.0, solid_uv, border);
-        Self::push_rect(&mut self.overlay_instances, x0 as f32, y0 as f32, 1.0, bar_h as f32, solid_uv, border);
-        Self::push_rect(&mut self.overlay_instances, (x0 + bar_w - 1) as f32, y0 as f32, 1.0, bar_h as f32, solid_uv, border);
+        Self::push_rect(
+            &mut self.overlay_instances,
+            x0 as f32,
+            y0 as f32,
+            bar_w as f32,
+            bar_h as f32,
+            solid_uv,
+            bg,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            x0 as f32,
+            y0 as f32,
+            bar_w as f32,
+            1.0,
+            solid_uv,
+            border,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            x0 as f32,
+            (y0 + bar_h - 1) as f32,
+            bar_w as f32,
+            1.0,
+            solid_uv,
+            border,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            x0 as f32,
+            y0 as f32,
+            1.0,
+            bar_h as f32,
+            solid_uv,
+            border,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            (x0 + bar_w - 1) as f32,
+            y0 as f32,
+            1.0,
+            bar_h as f32,
+            solid_uv,
+            border,
+        );
 
         let count_str = if search.total_matches == 0 {
             if search.query.is_empty() {
@@ -1539,11 +1943,34 @@ impl GpuRenderer {
         let border = palette.cursor;
         let r = pal.rect;
 
-        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, r.w as f32, r.h as f32, solid_uv, panel_bg);
-        self.push_overlay_text(r.x + 12, r.y + 5, r.x + r.w.saturating_sub(12), pal.title, palette.cursor, true);
+        Self::push_rect(
+            &mut self.overlay_instances,
+            r.x as f32,
+            r.y as f32,
+            r.w as f32,
+            r.h as f32,
+            solid_uv,
+            panel_bg,
+        );
+        self.push_overlay_text(
+            r.x + 12,
+            r.y + 5,
+            r.x + r.w.saturating_sub(12),
+            pal.title,
+            palette.cursor,
+            true,
+        );
 
         let ir = pal.input_rect;
-        Self::push_rect(&mut self.overlay_instances, ir.x as f32, ir.y as f32, ir.w as f32, ir.h as f32, solid_uv, input_bg);
+        Self::push_rect(
+            &mut self.overlay_instances,
+            ir.x as f32,
+            ir.y as f32,
+            ir.w as f32,
+            ir.h as f32,
+            solid_uv,
+            input_bg,
+        );
         let prompt_line = format!("> {}_", pal.query);
         self.push_overlay_text(
             ir.x + 8,
@@ -1556,9 +1983,25 @@ impl GpuRenderer {
 
         for row in &pal.rows {
             if row.selected {
-                Self::push_rect(&mut self.overlay_instances, row.rect.x as f32, row.rect.y as f32, row.rect.w as f32, row.rect.h as f32, solid_uv, sel_bg);
+                Self::push_rect(
+                    &mut self.overlay_instances,
+                    row.rect.x as f32,
+                    row.rect.y as f32,
+                    row.rect.w as f32,
+                    row.rect.h as f32,
+                    solid_uv,
+                    sel_bg,
+                );
             } else if row.hovered {
-                Self::push_rect(&mut self.overlay_instances, row.rect.x as f32, row.rect.y as f32, row.rect.w as f32, row.rect.h as f32, solid_uv, hov_bg);
+                Self::push_rect(
+                    &mut self.overlay_instances,
+                    row.rect.x as f32,
+                    row.rect.y as f32,
+                    row.rect.w as f32,
+                    row.rect.h as f32,
+                    solid_uv,
+                    hov_bg,
+                );
             }
             let ty = row.rect.y + row.rect.h.saturating_sub(cell_h) / 2;
             let sc_w = row.shortcut.chars().count() as u32 * cell_w;
@@ -1583,10 +2026,42 @@ impl GpuRenderer {
             }
         }
 
-        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, r.w as f32, 1.0, solid_uv, border);
-        Self::push_rect(&mut self.overlay_instances, r.x as f32, (r.y + r.h.saturating_sub(1)) as f32, r.w as f32, 1.0, solid_uv, border);
-        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, 1.0, r.h as f32, solid_uv, border);
-        Self::push_rect(&mut self.overlay_instances, (r.x + r.w.saturating_sub(1)) as f32, r.y as f32, 1.0, r.h as f32, solid_uv, border);
+        Self::push_rect(
+            &mut self.overlay_instances,
+            r.x as f32,
+            r.y as f32,
+            r.w as f32,
+            1.0,
+            solid_uv,
+            border,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            r.x as f32,
+            (r.y + r.h.saturating_sub(1)) as f32,
+            r.w as f32,
+            1.0,
+            solid_uv,
+            border,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            r.x as f32,
+            r.y as f32,
+            1.0,
+            r.h as f32,
+            solid_uv,
+            border,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            (r.x + r.w.saturating_sub(1)) as f32,
+            r.y as f32,
+            1.0,
+            r.h as f32,
+            solid_uv,
+            border,
+        );
     }
 
     fn enqueue_confirm_dialog(
@@ -1601,11 +2076,33 @@ impl GpuRenderer {
         let border = palette.cursor;
         let r = dlg.rect;
 
-        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, r.w as f32, r.h as f32, solid_uv, panel_bg);
-        self.push_overlay_text(r.x + 14, r.y + 10, r.x + r.w.saturating_sub(14), dlg.title, palette.cursor, true);
+        Self::push_rect(
+            &mut self.overlay_instances,
+            r.x as f32,
+            r.y as f32,
+            r.w as f32,
+            r.h as f32,
+            solid_uv,
+            panel_bg,
+        );
+        self.push_overlay_text(
+            r.x + 14,
+            r.y + 10,
+            r.x + r.w.saturating_sub(14),
+            dlg.title,
+            palette.cursor,
+            true,
+        );
 
         let body_y = r.y + cell_h + 22;
-        self.push_overlay_text(r.x + 14, body_y, r.x + r.w.saturating_sub(14), &dlg.body, palette.default_fg, false);
+        self.push_overlay_text(
+            r.x + 14,
+            body_y,
+            r.x + r.w.saturating_sub(14),
+            &dlg.body,
+            palette.default_fg,
+            false,
+        );
 
         let allow_bg = if dlg.allow_hovered {
             palette.cursor
@@ -1617,7 +2114,15 @@ impl GpuRenderer {
         } else {
             palette.default_fg
         };
-        Self::push_rect(&mut self.overlay_instances, dlg.allow_btn.x as f32, dlg.allow_btn.y as f32, dlg.allow_btn.w as f32, dlg.allow_btn.h as f32, solid_uv, allow_bg);
+        Self::push_rect(
+            &mut self.overlay_instances,
+            dlg.allow_btn.x as f32,
+            dlg.allow_btn.y as f32,
+            dlg.allow_btn.w as f32,
+            dlg.allow_btn.h as f32,
+            solid_uv,
+            allow_bg,
+        );
         let aw = dlg.allow_label.chars().count() as u32 * cell_w;
         self.push_overlay_text(
             dlg.allow_btn.x + dlg.allow_btn.w.saturating_sub(aw) / 2,
@@ -1633,7 +2138,15 @@ impl GpuRenderer {
         } else {
             btn_bg
         };
-        Self::push_rect(&mut self.overlay_instances, dlg.deny_btn.x as f32, dlg.deny_btn.y as f32, dlg.deny_btn.w as f32, dlg.deny_btn.h as f32, solid_uv, deny_bg);
+        Self::push_rect(
+            &mut self.overlay_instances,
+            dlg.deny_btn.x as f32,
+            dlg.deny_btn.y as f32,
+            dlg.deny_btn.w as f32,
+            dlg.deny_btn.h as f32,
+            solid_uv,
+            deny_bg,
+        );
         let dw = dlg.deny_label.chars().count() as u32 * cell_w;
         self.push_overlay_text(
             dlg.deny_btn.x + dlg.deny_btn.w.saturating_sub(dw) / 2,
@@ -1644,10 +2157,42 @@ impl GpuRenderer {
             false,
         );
 
-        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, r.w as f32, 1.0, solid_uv, border);
-        Self::push_rect(&mut self.overlay_instances, r.x as f32, (r.y + r.h.saturating_sub(1)) as f32, r.w as f32, 1.0, solid_uv, border);
-        Self::push_rect(&mut self.overlay_instances, r.x as f32, r.y as f32, 1.0, r.h as f32, solid_uv, border);
-        Self::push_rect(&mut self.overlay_instances, (r.x + r.w.saturating_sub(1)) as f32, r.y as f32, 1.0, r.h as f32, solid_uv, border);
+        Self::push_rect(
+            &mut self.overlay_instances,
+            r.x as f32,
+            r.y as f32,
+            r.w as f32,
+            1.0,
+            solid_uv,
+            border,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            r.x as f32,
+            (r.y + r.h.saturating_sub(1)) as f32,
+            r.w as f32,
+            1.0,
+            solid_uv,
+            border,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            r.x as f32,
+            r.y as f32,
+            1.0,
+            r.h as f32,
+            solid_uv,
+            border,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            (r.x + r.w.saturating_sub(1)) as f32,
+            r.y as f32,
+            1.0,
+            r.h as f32,
+            solid_uv,
+            border,
+        );
     }
 
     fn enqueue_rename_tab(
@@ -1664,11 +2209,51 @@ impl GpuRenderer {
 
         let bg = mix_rgb(palette.default_bg, palette.default_fg, 0.12);
         let border = palette.cursor;
-        Self::push_rect(&mut self.overlay_instances, x0 as f32, y0 as f32, bar_w as f32, bar_h as f32, solid_uv, bg);
-        Self::push_rect(&mut self.overlay_instances, x0 as f32, y0 as f32, bar_w as f32, 1.0, solid_uv, border);
-        Self::push_rect(&mut self.overlay_instances, x0 as f32, (y0 + bar_h - 1) as f32, bar_w as f32, 1.0, solid_uv, border);
-        Self::push_rect(&mut self.overlay_instances, x0 as f32, y0 as f32, 1.0, bar_h as f32, solid_uv, border);
-        Self::push_rect(&mut self.overlay_instances, (x0 + bar_w - 1) as f32, y0 as f32, 1.0, bar_h as f32, solid_uv, border);
+        Self::push_rect(
+            &mut self.overlay_instances,
+            x0 as f32,
+            y0 as f32,
+            bar_w as f32,
+            bar_h as f32,
+            solid_uv,
+            bg,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            x0 as f32,
+            y0 as f32,
+            bar_w as f32,
+            1.0,
+            solid_uv,
+            border,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            x0 as f32,
+            (y0 + bar_h - 1) as f32,
+            bar_w as f32,
+            1.0,
+            solid_uv,
+            border,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            x0 as f32,
+            y0 as f32,
+            1.0,
+            bar_h as f32,
+            solid_uv,
+            border,
+        );
+        Self::push_rect(
+            &mut self.overlay_instances,
+            (x0 + bar_w - 1) as f32,
+            y0 as f32,
+            1.0,
+            bar_h as f32,
+            solid_uv,
+            border,
+        );
 
         let text = format!("{}: {}_", rename.prompt, rename.value);
         self.push_overlay_text(
@@ -1863,7 +2448,8 @@ impl Renderer for GpuRenderer {
             self.gl.uniform_2_f32(self.u_viewport.as_ref(), fb_w, fb_h);
             self.gl.active_texture(glow::TEXTURE0);
             self.gl.bind_vertex_array(Some(self.vao));
-            self.gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
+            self.gl
+                .bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
 
             if self.pending_images.is_empty() && self.chrome_bg_instances.is_empty() {
                 self.bg_instances.extend_from_slice(&self.overlay_instances);
@@ -1876,8 +2462,12 @@ impl Renderer for GpuRenderer {
                     );
                     self.gl
                         .buffer_data_u8_slice(glow::ARRAY_BUFFER, raw_bytes, glow::STREAM_DRAW);
-                    self.gl
-                        .draw_arrays_instanced(glow::TRIANGLES, 0, 6, self.bg_instances.len() as i32);
+                    self.gl.draw_arrays_instanced(
+                        glow::TRIANGLES,
+                        0,
+                        6,
+                        self.bg_instances.len() as i32,
+                    );
                 }
             } else {
                 if !self.bg_instances.is_empty() {
@@ -1889,8 +2479,12 @@ impl Renderer for GpuRenderer {
                     );
                     self.gl
                         .buffer_data_u8_slice(glow::ARRAY_BUFFER, raw_bytes, glow::STREAM_DRAW);
-                    self.gl
-                        .draw_arrays_instanced(glow::TRIANGLES, 0, 6, self.bg_instances.len() as i32);
+                    self.gl.draw_arrays_instanced(
+                        glow::TRIANGLES,
+                        0,
+                        6,
+                        self.bg_instances.len() as i32,
+                    );
                 }
 
                 for &(tex, ref quad) in &self.pending_images {

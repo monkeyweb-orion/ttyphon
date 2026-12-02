@@ -451,7 +451,10 @@ mod tests {
         prefs.open_with_fonts(vec!["DejaVu Sans Mono".to_string()]);
 
         // Row 0 = Language: "auto" -> "pt-BR"
-        assert_eq!(prefs.adjust_selected(1, &mut cfg), PrefOutcome::ConfigChanged);
+        assert_eq!(
+            prefs.adjust_selected(1, &mut cfg),
+            PrefOutcome::ConfigChanged
+        );
         assert_eq!(cfg.window.language, "pt-BR");
 
         // Row 1 = Theme: Tokyo Night -> Catppuccin Mocha
@@ -492,7 +495,10 @@ mod tests {
 
         // Jump to CursorStyle (index 8) and cycle block -> bar -> underline -> block
         prefs.selected_idx = 8;
-        assert_eq!(prefs.adjust_selected(1, &mut cfg), PrefOutcome::ConfigChanged);
+        assert_eq!(
+            prefs.adjust_selected(1, &mut cfg),
+            PrefOutcome::ConfigChanged
+        );
         assert_eq!(cfg.terminal.cursor_style, "bar");
         prefs.adjust_selected(1, &mut cfg);
         assert_eq!(cfg.terminal.cursor_style, "underline");

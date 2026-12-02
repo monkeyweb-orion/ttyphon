@@ -201,14 +201,17 @@ impl FontAtlas {
             let glyph = self.rasterize_str_uncached(text, bold, italic);
             self.str_cache.insert(key.clone(), glyph);
         }
-        self.str_cache.get(&key).expect("cluster glyph was just inserted")
+        self.str_cache
+            .get(&key)
+            .expect("cluster glyph was just inserted")
     }
 
     fn rasterize_str_uncached(&mut self, text: &str, bold: bool, italic: bool) -> CachedGlyph {
         let px = self.physical_font_size();
         let line_h = self.cell_height as f32;
         let metrics = Metrics::new(px, line_h);
-        let max_w = (self.cell_width as f32 * (text.chars().count().max(2) as f32 + 2.0)).max(px * 8.0);
+        let max_w =
+            (self.cell_width as f32 * (text.chars().count().max(2) as f32 + 2.0)).max(px * 8.0);
 
         let mut buf = Buffer::new(&mut self.font_system, metrics);
         buf.set_wrap(Wrap::None);

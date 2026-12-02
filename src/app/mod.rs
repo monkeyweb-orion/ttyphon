@@ -322,7 +322,10 @@ impl App {
             self.config.terminal.scrollback,
             self.palette.clone(),
         );
-        terminal.set_default_cursor(self.config.cursor_shape(), self.config.terminal.cursor_blink);
+        terminal.set_default_cursor(
+            self.config.cursor_shape(),
+            self.config.terminal.cursor_blink,
+        );
         terminal.title = self.config.window.title.clone();
 
         Ok(Pane {
@@ -351,7 +354,10 @@ impl App {
                 if current_sig.is_some() && current_sig != last_sig {
                     last_sig = current_sig;
                     let reloaded = Config::load(Some(path.as_path()));
-                    if proxy.send_event(AppEvent::ConfigReloaded(reloaded)).is_err() {
+                    if proxy
+                        .send_event(AppEvent::ConfigReloaded(reloaded))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -450,29 +456,28 @@ impl App {
 
     pub(super) fn update_cursor_icon(&mut self) {
         let top_chrome = (self.menu_bar_height() + self.tab_bar_height()) as f64;
-        let desired =
-            if let Some(ref handle) = self.dragging_divider {
-                match handle.direction {
-                    SplitDirection::Horizontal => CursorIcon::EwResize,
-                    SplitDirection::Vertical => CursorIcon::NsResize,
-                }
-            } else if self.preferences.open
-                || self.palette_cmd.open
-                || self.confirm_dialog.is_some()
-                || self.menu.is_popup_open()
-                || self.cursor_px.1 < top_chrome
-            {
-                CursorIcon::Default
-            } else if let Some(handle) = self.hit_test_divider(self.cursor_px.0, self.cursor_px.1) {
-                match handle.direction {
-                    SplitDirection::Horizontal => CursorIcon::EwResize,
-                    SplitDirection::Vertical => CursorIcon::NsResize,
-                }
-            } else if self.modifiers.control_key() && self.hyperlink_under_cursor().is_some() {
-                CursorIcon::Pointer
-            } else {
-                CursorIcon::Text
-            };
+        let desired = if let Some(ref handle) = self.dragging_divider {
+            match handle.direction {
+                SplitDirection::Horizontal => CursorIcon::EwResize,
+                SplitDirection::Vertical => CursorIcon::NsResize,
+            }
+        } else if self.preferences.open
+            || self.palette_cmd.open
+            || self.confirm_dialog.is_some()
+            || self.menu.is_popup_open()
+            || self.cursor_px.1 < top_chrome
+        {
+            CursorIcon::Default
+        } else if let Some(handle) = self.hit_test_divider(self.cursor_px.0, self.cursor_px.1) {
+            match handle.direction {
+                SplitDirection::Horizontal => CursorIcon::EwResize,
+                SplitDirection::Vertical => CursorIcon::NsResize,
+            }
+        } else if self.modifiers.control_key() && self.hyperlink_under_cursor().is_some() {
+            CursorIcon::Pointer
+        } else {
+            CursorIcon::Text
+        };
         if desired != self.cursor_icon {
             self.cursor_icon = desired;
             if let Some(ref window) = self.window {
@@ -574,10 +579,8 @@ impl App {
                 if jump_to_last {
                     self.search.current_idx = self.search.matches.len() - 1;
                 } else {
-                    self.search.current_idx = self
-                        .search
-                        .current_idx
-                        .min(self.search.matches.len() - 1);
+                    self.search.current_idx =
+                        self.search.current_idx.min(self.search.matches.len() - 1);
                 }
                 let target_row = self.search.matches[self.search.current_idx].abs_row;
                 pane.terminal.scroll_to_abs_row(target_row);
@@ -654,7 +657,12 @@ impl App {
     }
 
     pub(super) fn cursor_blink_interval(&self) -> Duration {
-        Duration::from_millis(self.config.terminal.cursor_blink_interval_ms.clamp(150, 2000))
+        Duration::from_millis(
+            self.config
+                .terminal
+                .cursor_blink_interval_ms
+                .clamp(150, 2000),
+        )
     }
 
     pub(super) fn reset_cursor_blink(&mut self) {
@@ -716,8 +724,18 @@ impl App {
         let btn_y = y0 + panel_h.saturating_sub(btn_h + 12);
         let deny_w = (s.btn_deny.chars().count() as u32 * cell_w + 24).max(110);
         let allow_w = (s.btn_allow.chars().count() as u32 * cell_w + 24).max(120);
-        let deny_btn = Rect::new(x0 + panel_w.saturating_sub(deny_w + 14), btn_y, deny_w, btn_h);
-        let allow_btn = Rect::new(deny_btn.x.saturating_sub(allow_w + 10), btn_y, allow_w, btn_h);
+        let deny_btn = Rect::new(
+            x0 + panel_w.saturating_sub(deny_w + 14),
+            btn_y,
+            deny_w,
+            btn_h,
+        );
+        let allow_btn = Rect::new(
+            deny_btn.x.saturating_sub(allow_w + 10),
+            btn_y,
+            allow_w,
+            btn_h,
+        );
 
         Some(ConfirmDialogRenderData {
             rect: Rect::new(x0, y0, panel_w, panel_h),
@@ -776,8 +794,9 @@ impl App {
                                 })));
                             }
                             Err(err) => {
-                                let _ = reply_tx
-                                    .send(IpcResponse::err(format!("Failed writing to PTY: {err}")));
+                                let _ = reply_tx.send(IpcResponse::err(format!(
+                                    "Failed writing to PTY: {err}"
+                                )));
                             }
                         }
                     } else {
@@ -785,8 +804,7 @@ impl App {
                             .send(IpcResponse::err(format!("Pane {pane_id} no longer exists")));
                     }
                 } else {
-                    let _ = reply_tx
-                        .send(IpcResponse::err("User denied MCP command execution"));
+                    let _ = reply_tx.send(IpcResponse::err("User denied MCP command execution"));
                 }
             }
         }
@@ -968,11 +986,7 @@ fn send_desktop_notification(title: &str, body: &str) {
         .filter(|c| !c.is_control())
         .take(120)
         .collect();
-    let clean_body: String = body
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(512)
-        .collect();
+    let clean_body: String = body.chars().filter(|c| !c.is_control()).take(512).collect();
     if clean_body.is_empty() {
         return;
     }

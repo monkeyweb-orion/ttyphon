@@ -40,7 +40,7 @@ Installed-Size: ${INSTALLED_KB}
 Depends: libc6, libgcc-s1, fontconfig
 Recommends: libnotify-bin, xdg-utils
 Provides: x-terminal-emulator
-Maintainer: Fernando <fernandofbp@gmail.com>
+Maintainer: ttyphon maintainers <monkeyweb-orion@users.noreply.github.com>
 Homepage: https://github.com/monkeyweb-orion/ttyphon
 Description: Modern Linux terminal emulator in Rust with built-in MCP server
  ttyphon is a Linux terminal emulator built from scratch in Rust with hybrid

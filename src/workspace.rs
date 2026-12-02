@@ -528,9 +528,9 @@ impl Workspace {
                 };
                 let mut remaining_ids = Vec::new();
                 new_root.collect_pane_ids(&mut remaining_ids);
-                let new_zoom = tab.zoomed_pane.filter(|&z| {
-                    z != pane_id && remaining_ids.len() > 1 && new_root.contains(z)
-                });
+                let new_zoom = tab
+                    .zoomed_pane
+                    .filter(|&z| z != pane_id && remaining_ids.len() > 1 && new_root.contains(z));
                 self.tabs.insert(
                     idx,
                     Tab {

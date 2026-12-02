@@ -1,9 +1,7 @@
 use std::path::PathBuf;
 
 use crate::config::{Config, DEFAULT_CONFIG_TOML};
-use crate::ipc::{
-    discover_active_socket, send_ipc_request, shell_integration_script, IpcRequest,
-};
+use crate::ipc::{discover_active_socket, send_ipc_request, shell_integration_script, IpcRequest};
 use crate::mcp;
 use crate::renderer::RendererPreference;
 
@@ -87,6 +85,10 @@ impl CliOverrides {
                 "--lang" => {
                     language = args.next();
                 }
+                "--version" | "-V" => {
+                    println!("ttyphon {}", env!("CARGO_PKG_VERSION"));
+                    std::process::exit(0);
+                }
                 "--help" | "-h" => {
                     println!(
                         "ttyphon - Linux terminal emulator in Rust\n\
@@ -106,6 +108,7 @@ impl CliOverrides {
                                --mcp                      Run built-in MCP stdio server for AI clients\n\
                                --ipc-call <JSON>          Send a single IPC JSON request and print reply\n\
                                --socket <PATH>            Explicit IPC socket path for --mcp / --ipc-call\n\
+                           -V, --version                  Print version information and exit\n\
                            -h, --help                     Show this help message"
                     );
                     std::process::exit(0);

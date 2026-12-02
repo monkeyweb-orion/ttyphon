@@ -8,9 +8,20 @@ const GLYPH_PAD: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum AtlasKey {
-    Glyph { ch: char, bold: bool, italic: bool },
-    Cluster { text: String, bold: bool, italic: bool },
-    Curly { width: u32, height: u32 },
+    Glyph {
+        ch: char,
+        bold: bool,
+        italic: bool,
+    },
+    Cluster {
+        text: String,
+        bold: bool,
+        italic: bool,
+    },
+    Curly {
+        width: u32,
+        height: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]

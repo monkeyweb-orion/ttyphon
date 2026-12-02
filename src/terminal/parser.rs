@@ -154,7 +154,12 @@ impl Perform for Terminal {
                 return;
             }
         }
-        if width == 0 || matches!(c, '\u{200D}' | '\u{FE0E}' | '\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}') {
+        if width == 0
+            || matches!(
+                c,
+                '\u{200D}' | '\u{FE0E}' | '\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}'
+            )
+        {
             if let Some(prev_col) = self.prev_grapheme_col() {
                 self.append_grapheme_to_cell(self.cursor.row, prev_col, c);
                 if c == '\u{200D}' {
@@ -818,7 +823,10 @@ pub(super) fn find_url_at_col(line: &str, col: usize) -> Option<String> {
             let mut end_col = start_col;
             for ch in rest.chars() {
                 if ch.is_whitespace()
-                    || matches!(ch, '"' | '\'' | '<' | '>' | '[' | ']' | '{' | '}' | '(' | ')')
+                    || matches!(
+                        ch,
+                        '"' | '\'' | '<' | '>' | '[' | ']' | '{' | '}' | '(' | ')'
+                    )
                 {
                     break;
                 }

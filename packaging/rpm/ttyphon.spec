@@ -45,5 +45,5 @@ make install DESTDIR=%{buildroot} PREFIX=%{_prefix}
 %{_datadir}/terminfo/t/ttyphon
 
 %changelog
-* Wed Dec 02 2026 Fernando <fernandofbp@gmail.com> - 0.2.0-1
+* Wed Dec 02 2026 ttyphon maintainers <monkeyweb-orion@users.noreply.github.com> - 0.2.0-1
 - Initial Linux distribution package for ttyphon 0.2.0

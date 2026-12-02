@@ -209,12 +209,7 @@ impl Terminal {
         Self::with_options(cols, rows, DEFAULT_MAX_SCROLLBACK, Palette::default())
     }
 
-    pub fn with_options(
-        cols: usize,
-        rows: usize,
-        max_scrollback: usize,
-        palette: Palette,
-    ) -> Self {
+    pub fn with_options(cols: usize, rows: usize, max_scrollback: usize, palette: Palette) -> Self {
         let cols = cols.max(1);
         let rows = rows.max(1);
         let default_cursor = Cursor::default();
@@ -318,7 +313,9 @@ impl Terminal {
         if extra_id == 0 {
             return None;
         }
-        self.graphemes.get((extra_id - 1) as usize).map(String::as_str)
+        self.graphemes
+            .get((extra_id - 1) as usize)
+            .map(String::as_str)
     }
 
     pub(super) fn prev_grapheme_col(&self) -> Option<usize> {
@@ -1071,7 +1068,7 @@ mod tests {
         assert_eq!(term.modes.kitty_keyboard_flags, 0);
 
         // OSC 7 CWD + OSC 133 semantic command block
-        term.process_bytes(b"\x1b]7;file://linux/home/fernando/Projects\x07");
+        term.process_bytes(b"\x1b]7;file://linux/home/user/projects\x07");
         term.process_bytes(
             b"\x1b]133;A\x07$ \x1b]133;B\x07cargo test\x1b]133;C\x07\r\nall passed\r\n\x1b]133;D;0\x07",
         );
@@ -1079,7 +1076,7 @@ mod tests {
         assert_eq!(snap.command, "cargo test");
         assert_eq!(snap.output, "all passed");
         assert_eq!(snap.exit_code, Some(0));
-        assert_eq!(snap.cwd.as_deref(), Some("/home/fernando/Projects"));
+        assert_eq!(snap.cwd.as_deref(), Some("/home/user/projects"));
 
         // OSC 8 hyperlink (https allowed; file:// rejected for security)
         term.process_bytes(b"\x1b]8;;https://rust-lang.org\x07Rust\x1b]8;;\x07");
@@ -1151,7 +1148,9 @@ mod tests {
             b"\x1b]133;A\x07$ \x1b]133;B\x07echo hello_world\x1b]133;C\x07\r\nhello_world\r\n\x1b]133;D;0\x07",
         );
         osc_term.resize(30, 5);
-        let snap = osc_term.last_command_snapshot().expect("block survives reflow");
+        let snap = osc_term
+            .last_command_snapshot()
+            .expect("block survives reflow");
         assert_eq!(snap.command, "echo hello_world");
         assert_eq!(snap.output, "hello_world");
         assert_eq!(snap.exit_code, Some(0));
@@ -1268,9 +1267,15 @@ mod tests {
         term.process_bytes(b"\x1b]133;A\x07$ \x1b]133;B\x07running");
 
         // Live viewport shows abs rows 3..=6: row 0 = block 1 (Failed), row 3 = block 2 (Running)
-        assert_eq!(term.prompt_marker_at_visible_row(0), Some(PromptStatus::Failed));
+        assert_eq!(
+            term.prompt_marker_at_visible_row(0),
+            Some(PromptStatus::Failed)
+        );
         assert_eq!(term.prompt_marker_at_visible_row(1), None);
-        assert_eq!(term.prompt_marker_at_visible_row(3), Some(PromptStatus::Running));
+        assert_eq!(
+            term.prompt_marker_at_visible_row(3),
+            Some(PromptStatus::Running)
+        );
 
         // Jump up to previous prompt (block 1 -> desired_top 1, then block 0 -> desired_top 0)
         assert!(term.jump_to_prev_prompt());
@@ -1279,7 +1284,10 @@ mod tests {
         assert!(term.jump_to_prev_prompt());
         let off2 = term.scroll_offset();
         assert!(off2 > off1);
-        assert_eq!(term.prompt_marker_at_visible_row(0), Some(PromptStatus::Success));
+        assert_eq!(
+            term.prompt_marker_at_visible_row(0),
+            Some(PromptStatus::Success)
+        );
 
         // Jump forward back down to live viewport
         assert!(term.jump_to_next_prompt());
@@ -1296,8 +1304,12 @@ mod tests {
     fn osc133_list_commands_and_completed_counter() {
         let mut term = Terminal::new(30, 8);
         assert_eq!(term.completed_command_count(), 0);
-        term.process_bytes(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd1\x1b]133;C\x07\r\nout1\r\n\x1b]133;D;0\x07");
-        term.process_bytes(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd2\x1b]133;C\x07\r\nout2\r\n\x1b]133;D;2\x07");
+        term.process_bytes(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07cmd1\x1b]133;C\x07\r\nout1\r\n\x1b]133;D;0\x07",
+        );
+        term.process_bytes(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07cmd2\x1b]133;C\x07\r\nout2\r\n\x1b]133;D;2\x07",
+        );
         assert_eq!(term.completed_command_count(), 2);
         let list = term.list_command_snapshots(10);
         assert_eq!(list.len(), 2);

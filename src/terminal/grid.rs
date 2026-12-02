@@ -181,7 +181,8 @@ impl Terminal {
         let count = count.min(region_height);
         let blank = self.blank_cell();
 
-        let save_to_scrollback = !self.modes.alternate_screen && top == 0 && bottom == self.rows - 1;
+        let save_to_scrollback =
+            !self.modes.alternate_screen && top == 0 && bottom == self.rows - 1;
 
         for _ in 0..count {
             let removed = self.grid.remove(top);
@@ -340,10 +341,7 @@ fn reflow_primary_buffers(
     let cursor_was_pending_wrap = cursor.pending_wrap;
 
     // Trim completely blank rows strictly below both the last non-blank row and the cursor row
-    let last_non_blank = all_rows
-        .iter()
-        .rposition(|r| !r.is_blank())
-        .unwrap_or(0);
+    let last_non_blank = all_rows.iter().rposition(|r| !r.is_blank()).unwrap_or(0);
     let used_len = (last_non_blank.max(cursor_abs_row) + 1).min(old_total);
 
     let mut new_rows_all: Vec<Row> = Vec::with_capacity(used_len);

@@ -252,7 +252,14 @@ impl GraphicsStore {
                         advance_col: None,
                     }
                 } else {
-                    self.place_image(&stored, &params, cursor_abs_row, cursor_col, term_cols, quiet)
+                    self.place_image(
+                        &stored,
+                        &params,
+                        cursor_abs_row,
+                        cursor_col,
+                        term_cols,
+                        quiet,
+                    )
                 }
             }
             _ => GraphicsOutcome {

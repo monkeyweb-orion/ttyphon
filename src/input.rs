@@ -122,24 +122,48 @@ fn default_bindings() -> HashMap<KeyCombo, InputAction> {
         ("Ctrl+Shift+V", InputAction::Paste),
         ("Ctrl+Shift+T", InputAction::NewTab),
         ("Ctrl+Shift+W", InputAction::ClosePane),
-        ("Ctrl+Shift+D", InputAction::SplitPane(SplitDirection::Horizontal)),
-        ("Ctrl+Shift+E", InputAction::SplitPane(SplitDirection::Vertical)),
+        (
+            "Ctrl+Shift+D",
+            InputAction::SplitPane(SplitDirection::Horizontal),
+        ),
+        (
+            "Ctrl+Shift+E",
+            InputAction::SplitPane(SplitDirection::Vertical),
+        ),
         ("Ctrl+Shift+Z", InputAction::TogglePaneZoom),
         ("Ctrl+Shift+F", InputAction::ToggleSearch),
         ("Ctrl+Shift+P", InputAction::OpenCommandPalette),
         ("Ctrl+Shift+R", InputAction::RenameTab),
         ("Ctrl+Shift+G", InputAction::CopyLastCommand),
         ("Ctrl+Shift+Tab", InputAction::PrevTab),
-        ("Ctrl+Shift+ArrowLeft", InputAction::FocusPane(FocusDir::Left)),
-        ("Ctrl+Shift+ArrowRight", InputAction::FocusPane(FocusDir::Right)),
+        (
+            "Ctrl+Shift+ArrowLeft",
+            InputAction::FocusPane(FocusDir::Left),
+        ),
+        (
+            "Ctrl+Shift+ArrowRight",
+            InputAction::FocusPane(FocusDir::Right),
+        ),
         ("Ctrl+Shift+ArrowUp", InputAction::FocusPane(FocusDir::Up)),
-        ("Ctrl+Shift+ArrowDown", InputAction::FocusPane(FocusDir::Down)),
+        (
+            "Ctrl+Shift+ArrowDown",
+            InputAction::FocusPane(FocusDir::Down),
+        ),
         ("Ctrl+Shift+PageUp", InputAction::JumpPrevPrompt),
         ("Ctrl+Shift+PageDown", InputAction::JumpNextPrompt),
-        ("Ctrl+Alt+ArrowLeft", InputAction::ResizePane(FocusDir::Left)),
-        ("Ctrl+Alt+ArrowRight", InputAction::ResizePane(FocusDir::Right)),
+        (
+            "Ctrl+Alt+ArrowLeft",
+            InputAction::ResizePane(FocusDir::Left),
+        ),
+        (
+            "Ctrl+Alt+ArrowRight",
+            InputAction::ResizePane(FocusDir::Right),
+        ),
         ("Ctrl+Alt+ArrowUp", InputAction::ResizePane(FocusDir::Up)),
-        ("Ctrl+Alt+ArrowDown", InputAction::ResizePane(FocusDir::Down)),
+        (
+            "Ctrl+Alt+ArrowDown",
+            InputAction::ResizePane(FocusDir::Down),
+        ),
         ("Ctrl+Alt+0", InputAction::EqualizeSplits),
         ("Ctrl+Tab", InputAction::NextTab),
         ("Shift+Insert", InputAction::Paste),
@@ -301,7 +325,13 @@ pub fn translate_key(
     modes: TerminalModes,
     keymap: &KeyMap,
 ) -> InputAction {
-    translate_key_parts(&event.logical_key, event.text.as_deref(), mods, modes, keymap)
+    translate_key_parts(
+        &event.logical_key,
+        event.text.as_deref(),
+        mods,
+        modes,
+        keymap,
+    )
 }
 
 pub(crate) fn translate_key_parts(
@@ -611,11 +641,23 @@ mod tests {
             InputAction::JumpPrevPrompt
         );
         assert_eq!(
-            translate_key_parts(&Key::Named(NamedKey::PageDown), None, ctrl_shift, modes, &km),
+            translate_key_parts(
+                &Key::Named(NamedKey::PageDown),
+                None,
+                ctrl_shift,
+                modes,
+                &km
+            ),
             InputAction::JumpNextPrompt
         );
         assert_eq!(
-            translate_key_parts(&Key::Named(NamedKey::ArrowRight), None, ctrl_alt, modes, &km),
+            translate_key_parts(
+                &Key::Named(NamedKey::ArrowRight),
+                None,
+                ctrl_alt,
+                modes,
+                &km
+            ),
             InputAction::ResizePane(FocusDir::Right)
         );
         assert_eq!(

@@ -211,7 +211,8 @@ impl App {
                         .collect()
                 };
                 if let Err(err) = pane.pty.write_all(payload.as_bytes()) {
-                    let _ = reply_tx.send(IpcResponse::err(format!("Failed writing to PTY: {err}")));
+                    let _ =
+                        reply_tx.send(IpcResponse::err(format!("Failed writing to PTY: {err}")));
                     return;
                 }
                 self.request_redraw();

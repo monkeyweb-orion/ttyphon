@@ -835,11 +835,13 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(handle) = self.dragging_divider.clone() {
                     let ratio = match handle.direction {
                         SplitDirection::Horizontal => {
-                            let usable = handle.container.w.saturating_sub(DIVIDER_PX).max(1) as f64;
+                            let usable =
+                                handle.container.w.saturating_sub(DIVIDER_PX).max(1) as f64;
                             ((position.x - handle.container.x as f64) / usable) as f32
                         }
                         SplitDirection::Vertical => {
-                            let usable = handle.container.h.saturating_sub(DIVIDER_PX).max(1) as f64;
+                            let usable =
+                                handle.container.h.saturating_sub(DIVIDER_PX).max(1) as f64;
                             ((position.y - handle.container.y as f64) / usable) as f32
                         }
                     };
@@ -856,7 +858,8 @@ impl ApplicationHandler<AppEvent> for App {
                     if let Some(tab) = self.workspace.active_tab() {
                         let bounds = self.workspace_bounds();
                         let (rects, _) = tab.layout(bounds, DIVIDER_PX);
-                        if let Some((_, rect)) = rects.into_iter().find(|(id, _)| *id == sel_pane_id)
+                        if let Some((_, rect)) =
+                            rects.into_iter().find(|(id, _)| *id == sel_pane_id)
                         {
                             if let Some((col, row)) = self.cell_at_cursor(sel_pane_id, rect) {
                                 if let Some(pane) = self.workspace.panes.get_mut(&sel_pane_id) {
@@ -917,9 +920,14 @@ impl ApplicationHandler<AppEvent> for App {
                     self.compute_confirm_dialog_render(win_w, win_h, cell_w, cell_h)
                 {
                     if button == MouseButton::Left && state == ElementState::Pressed {
-                        if dlg_data.allow_btn.contains(self.cursor_px.0, self.cursor_px.1) {
+                        if dlg_data
+                            .allow_btn
+                            .contains(self.cursor_px.0, self.cursor_px.1)
+                        {
                             self.resolve_confirm_dialog(true, event_loop);
-                        } else if dlg_data.deny_btn.contains(self.cursor_px.0, self.cursor_px.1)
+                        } else if dlg_data
+                            .deny_btn
+                            .contains(self.cursor_px.0, self.cursor_px.1)
                             || !dlg_data.rect.contains(self.cursor_px.0, self.cursor_px.1)
                         {
                             self.resolve_confirm_dialog(false, event_loop);
@@ -1537,11 +1545,12 @@ impl ApplicationHandler<AppEvent> for App {
                         } else {
                             (&[][..], None)
                         };
-                        let cursor_phase = if focused && self.window_focused && pane.terminal.cursor().blink {
-                            self.cursor_blink_on
-                        } else {
-                            true
-                        };
+                        let cursor_phase =
+                            if focused && self.window_focused && pane.terminal.cursor().blink {
+                                self.cursor_blink_on
+                            } else {
+                                true
+                            };
                         pane_views.push(PaneRenderView {
                             terminal: &pane.terminal,
                             rect: *rect,
@@ -1631,17 +1640,23 @@ impl ApplicationHandler<AppEvent> for App {
                 };
 
                 let palette_data = if self.palette_cmd.open {
-                    Some(self.palette_cmd.compute_render_data(s, win_w, win_h, cell_w, cell_h))
+                    Some(
+                        self.palette_cmd
+                            .compute_render_data(s, win_w, win_h, cell_w, cell_h),
+                    )
                 } else {
                     None
                 };
 
                 let confirm_data = self.compute_confirm_dialog_render(win_w, win_h, cell_w, cell_h);
 
-                let rename_data = self.rename_tab_value.as_deref().map(|val| RenameTabRenderData {
-                    prompt: s.rename_tab_prompt,
-                    value: val,
-                });
+                let rename_data = self
+                    .rename_tab_value
+                    .as_deref()
+                    .map(|val| RenameTabRenderData {
+                        prompt: s.rename_tab_prompt,
+                        value: val,
+                    });
 
                 let frame = RenderFrame {
                     panes: &pane_views,

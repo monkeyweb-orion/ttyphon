@@ -268,7 +268,12 @@ impl Config {
         std::env::var("HOME")
             .ok()
             .filter(|h| !h.is_empty())
-            .map(|home| PathBuf::from(home).join(".config").join("ttyphon").join("ttyphon.toml"))
+            .map(|home| {
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("ttyphon")
+                    .join("ttyphon.toml")
+            })
     }
 
     pub fn resolve_config_path(explicit_path: Option<&Path>) -> Option<PathBuf> {

@@ -4,7 +4,7 @@ _ttyphon() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    opts="-c --config --print-default-config --shell-integration -e --shell -d --working-directory --font-size --opacity --lang --gpu --cpu --ipc --mcp --ipc-call --socket -h --help"
+    opts="-c --config --print-default-config --shell-integration -e --shell -d --working-directory --font-size --opacity --lang --gpu --cpu --ipc --mcp --ipc-call --socket -V --version -h --help"
 
     case "${prev}" in
         -c|--config|--socket|-e|--shell)

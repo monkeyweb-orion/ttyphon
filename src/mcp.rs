@@ -83,7 +83,10 @@ pub fn handle_mcp_message(req: &Value, explicit_socket: Option<&PathBuf>) -> Opt
         "tools/call" => {
             let params = req.get("params").cloned().unwrap_or(Value::Null);
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
 
             let result = dispatch_tool(name, &args, explicit_socket);
             Some(json!({
@@ -129,7 +132,10 @@ fn dispatch_tool(name: &str, args: &Value, explicit_socket: Option<&PathBuf>) ->
         "ttyphon_read_scrollback" => {
             let mut r = empty_req("read_scrollback");
             r.pane_id = args.get("pane_id").and_then(|v| v.as_u64());
-            r.lines = args.get("lines").and_then(|v| v.as_u64()).map(|n| n as usize);
+            r.lines = args
+                .get("lines")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
             r
         }
         "ttyphon_last_command" => {
@@ -140,13 +146,19 @@ fn dispatch_tool(name: &str, args: &Value, explicit_socket: Option<&PathBuf>) ->
         "ttyphon_list_commands" => {
             let mut r = empty_req("list_commands");
             r.pane_id = args.get("pane_id").and_then(|v| v.as_u64());
-            r.limit = args.get("limit").and_then(|v| v.as_u64()).map(|n| n as usize);
+            r.limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
             r
         }
         "ttyphon_send_text" => {
             let mut r = empty_req("send_text");
             r.pane_id = args.get("pane_id").and_then(|v| v.as_u64());
-            r.text = args.get("text").and_then(|v| v.as_str()).map(str::to_string);
+            r.text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             r.execute = args.get("execute").and_then(|v| v.as_bool());
             r
         }

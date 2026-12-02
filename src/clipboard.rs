@@ -40,10 +40,7 @@ impl ClipboardManager {
 
     pub fn get_primary(&mut self) -> Option<String> {
         let cb = self.inner.as_mut()?;
-        cb.get()
-            .clipboard(LinuxClipboardKind::Primary)
-            .text()
-            .ok()
+        cb.get().clipboard(LinuxClipboardKind::Primary).text().ok()
     }
 }
 

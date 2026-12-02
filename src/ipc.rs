@@ -102,7 +102,8 @@ impl IpcServer {
 
                 let mut line = String::new();
                 let read_res = {
-                    let mut limited = BufReader::new(&stream).take((MAX_IPC_REQUEST_BYTES + 1) as u64);
+                    let mut limited =
+                        BufReader::new(&stream).take((MAX_IPC_REQUEST_BYTES + 1) as u64);
                     limited.read_line(&mut line)
                 };
 
@@ -188,10 +189,12 @@ fn secure_socket_path() -> Result<PathBuf, String> {
     // Fallback: create a strictly owner-only 0700 directory under /tmp
     let dir = PathBuf::from(format!("/tmp/ttyphon-{uid}"));
     if !dir.exists() {
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|e| format!("Failed to create private IPC directory {}: {e}", dir.display()))?;
+        DirBuilder::new().mode(0o700).create(&dir).map_err(|e| {
+            format!(
+                "Failed to create private IPC directory {}: {e}",
+                dir.display()
+            )
+        })?;
     }
     let meta = fs::symlink_metadata(&dir)
         .map_err(|e| format!("Failed to stat IPC directory {}: {e}", dir.display()))?;
@@ -260,8 +263,12 @@ pub fn send_ipc_request(socket_path: &Path, request: &IpcRequest) -> Result<IpcR
         ));
     }
 
-    let mut stream = UnixStream::connect(socket_path)
-        .map_err(|e| format!("Cannot connect to ttyphon socket {}: {e}", socket_path.display()))?;
+    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+        format!(
+            "Cannot connect to ttyphon socket {}: {e}",
+            socket_path.display()
+        )
+    })?;
     let timeout = request_reply_timeout(request) + Duration::from_secs(5);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -360,7 +367,9 @@ mod tests {
     #[test]
     fn ipc_server_sets_0600_and_rejects_oversized_payload() {
         let server = IpcServer::start(|incoming| {
-            let _ = incoming.reply_tx.send(IpcResponse::ok(serde_json::json!({"pong": true})));
+            let _ = incoming
+                .reply_tx
+                .send(IpcResponse::ok(serde_json::json!({"pong": true})));
             true
         })
         .expect("start IPC server");
@@ -376,7 +385,9 @@ mod tests {
         let _ = stream.flush();
 
         let mut reply = String::new();
-        BufReader::new(stream).read_line(&mut reply).expect("read reply");
+        BufReader::new(stream)
+            .read_line(&mut reply)
+            .expect("read reply");
         let resp: IpcResponse = serde_json::from_str(reply.trim()).expect("valid json");
         assert!(!resp.ok);
         assert!(resp.error.unwrap_or_default().contains("64 KB"));

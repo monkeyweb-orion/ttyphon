@@ -1,0 +1,61 @@
+name: Bug Report
+description: Report a bug or rendering/protocol issue in ttyphon
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Clear and concise summary of what went wrong.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Commands, keystrokes, or escape sequences needed to trigger the bug.
+      placeholder: |
+        1. Start ttyphon with ...
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: ttyphon Version
+      description: Output of `ttyphon --version` (or commit SHA).
+      placeholder: "ttyphon 0.2.0"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Linux Environment
+      description: Distro, display server (Wayland/X11), desktop/compositor, and GPU/driver.
+      placeholder: "Ubuntu 24.04 / Wayland (GNOME Mutter) / Mesa Intel"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: renderer
+    attributes:
+      label: Renderer Backend
+      options:
+        - Auto (GPU)
+        - Forced GPU (--gpu)
+        - CPU fallback (--cpu)
+        - Unknown
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Terminal Logs / Config Snippet
+      description: Startup stderr line (`ttyphon started | renderer: ...`) and relevant `ttyphon.toml` lines.
+      render: text
