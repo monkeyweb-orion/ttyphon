@@ -1314,9 +1314,23 @@ mod tests {
         let list = term.list_command_snapshots(10);
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].command, "cmd1");
+        assert_eq!(list[0].output, "out1");
         assert_eq!(list[0].exit_code, Some(0));
         assert_eq!(list[1].command, "cmd2");
+        assert_eq!(list[1].output, "out2");
         assert_eq!(list[1].exit_code, Some(2));
+
+        // Real bash/zsh/fish behavior: Enter echoes CRLF BEFORE preexec emits OSC 133;C at col 0
+        let mut real_shell = Terminal::new(40, 8);
+        real_shell.process_bytes(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07uname -sr\r\n\x1b]133;C\x07Linux 6.8\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ",
+        );
+        let snap = real_shell
+            .last_command_snapshot()
+            .expect("real shell block");
+        assert_eq!(snap.command, "uname -sr");
+        assert_eq!(snap.output, "Linux 6.8");
+        assert_eq!(snap.exit_code, Some(0));
     }
 
     #[test]

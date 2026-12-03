@@ -1731,17 +1731,72 @@ impl GpuRenderer {
 
             let val_x0 = row.left_btn.x + row.left_btn.w + 6;
             let val_max = row.right_btn.x.saturating_sub(6);
-            let val_w =
-                (row.value.chars().count() as u32 * cell_w).min(val_max.saturating_sub(val_x0));
-            let val_cx = val_x0 + val_max.saturating_sub(val_x0 + val_w) / 2;
-            self.push_overlay_text(
-                val_cx,
-                ty,
-                val_max,
-                &row.value,
-                palette.cursor,
-                row.selected,
-            );
+            if row.editing {
+                let box_x = row.left_btn.x + row.left_btn.w + 3;
+                let box_w = row.right_btn.x.saturating_sub(box_x + 3);
+                let box_y = row.rect.y + 2;
+                let box_h = row.rect.h.saturating_sub(4);
+                let edit_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.16);
+                Self::push_rect(
+                    &mut self.overlay_instances,
+                    box_x as f32,
+                    box_y as f32,
+                    box_w as f32,
+                    box_h as f32,
+                    solid_uv,
+                    edit_bg,
+                );
+                Self::push_rect(
+                    &mut self.overlay_instances,
+                    box_x as f32,
+                    box_y as f32,
+                    box_w as f32,
+                    1.0,
+                    solid_uv,
+                    palette.cursor,
+                );
+                Self::push_rect(
+                    &mut self.overlay_instances,
+                    box_x as f32,
+                    (box_y + box_h.saturating_sub(1)) as f32,
+                    box_w as f32,
+                    1.0,
+                    solid_uv,
+                    palette.cursor,
+                );
+                Self::push_rect(
+                    &mut self.overlay_instances,
+                    box_x as f32,
+                    box_y as f32,
+                    1.0,
+                    box_h as f32,
+                    solid_uv,
+                    palette.cursor,
+                );
+                Self::push_rect(
+                    &mut self.overlay_instances,
+                    (box_x + box_w.saturating_sub(1)) as f32,
+                    box_y as f32,
+                    1.0,
+                    box_h as f32,
+                    solid_uv,
+                    palette.cursor,
+                );
+                let display = format!("{}_", row.value);
+                self.push_overlay_text(val_x0 + 2, ty, val_max, &display, palette.default_fg, true);
+            } else {
+                let val_w =
+                    (row.value.chars().count() as u32 * cell_w).min(val_max.saturating_sub(val_x0));
+                let val_cx = val_x0 + val_max.saturating_sub(val_x0 + val_w) / 2;
+                self.push_overlay_text(
+                    val_cx,
+                    ty,
+                    val_max,
+                    &row.value,
+                    palette.cursor,
+                    row.selected,
+                );
+            }
         }
 
         if let Some(ref msg) = prefs.status_msg {
@@ -1749,12 +1804,37 @@ impl GpuRenderer {
             self.push_overlay_text(
                 r.x + 14,
                 sy,
-                prefs.save_btn.x.saturating_sub(10),
+                prefs.mcp_btn.x.saturating_sub(10),
                 msg,
                 palette.ansi[2],
                 false,
             );
         }
+
+        let mcp_bg = if prefs.mcp_hovered {
+            row_sel_bg
+        } else {
+            btn_bg
+        };
+        Self::push_rect(
+            &mut self.overlay_instances,
+            prefs.mcp_btn.x as f32,
+            prefs.mcp_btn.y as f32,
+            prefs.mcp_btn.w as f32,
+            prefs.mcp_btn.h as f32,
+            solid_uv,
+            mcp_bg,
+        );
+        let mcp_label = prefs.mcp_label;
+        let mlw = mcp_label.chars().count() as u32 * cell_w;
+        self.push_overlay_text(
+            prefs.mcp_btn.x + prefs.mcp_btn.w.saturating_sub(mlw) / 2,
+            prefs.mcp_btn.y + prefs.mcp_btn.h.saturating_sub(cell_h) / 2,
+            prefs.mcp_btn.x + prefs.mcp_btn.w,
+            mcp_label,
+            palette.default_fg,
+            false,
+        );
 
         let save_bg = if prefs.save_hovered {
             palette.cursor

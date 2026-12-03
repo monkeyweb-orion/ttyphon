@@ -1144,27 +1144,80 @@ impl SoftbufferRenderer {
                 true,
             );
 
-            // Centered current value between "<" and ">"
+            // Centered current value (or inline edit input box) between "<" and ">"
             let val_x0 = row.left_btn.x + row.left_btn.w + 6;
             let val_max = row.right_btn.x.saturating_sub(6);
-            let val_w =
-                (row.value.chars().count() as u32 * cell_w).min(val_max.saturating_sub(val_x0));
-            let val_cx = val_x0 + val_max.saturating_sub(val_x0 + val_w) / 2;
-            Self::draw_text_line(
-                font,
-                buffer,
-                fb_w,
-                fb_h,
-                val_cx,
-                ty,
-                val_max,
-                &row.value,
-                palette.cursor,
-                row.selected,
-            );
+            if row.editing {
+                let box_x = row.left_btn.x + row.left_btn.w + 3;
+                let box_w = row.right_btn.x.saturating_sub(box_x + 3);
+                let box_y = row.rect.y + 2;
+                let box_h = row.rect.h.saturating_sub(4);
+                let edit_bg = mix_rgb(palette.default_bg, palette.default_fg, 0.16);
+                Self::fill_rect(
+                    buffer,
+                    fb_w,
+                    fb_h,
+                    box_x,
+                    box_y,
+                    box_w,
+                    box_h,
+                    edit_bg.to_u32(),
+                );
+                Self::fill_rect(buffer, fb_w, fb_h, box_x, box_y, box_w, 1, border.to_u32());
+                Self::fill_rect(
+                    buffer,
+                    fb_w,
+                    fb_h,
+                    box_x,
+                    box_y + box_h.saturating_sub(1),
+                    box_w,
+                    1,
+                    border.to_u32(),
+                );
+                Self::fill_rect(buffer, fb_w, fb_h, box_x, box_y, 1, box_h, border.to_u32());
+                Self::fill_rect(
+                    buffer,
+                    fb_w,
+                    fb_h,
+                    box_x + box_w.saturating_sub(1),
+                    box_y,
+                    1,
+                    box_h,
+                    border.to_u32(),
+                );
+                let display = format!("{}_", row.value);
+                Self::draw_text_line(
+                    font,
+                    buffer,
+                    fb_w,
+                    fb_h,
+                    val_x0 + 2,
+                    ty,
+                    val_max,
+                    &display,
+                    palette.default_fg,
+                    true,
+                );
+            } else {
+                let val_w =
+                    (row.value.chars().count() as u32 * cell_w).min(val_max.saturating_sub(val_x0));
+                let val_cx = val_x0 + val_max.saturating_sub(val_x0 + val_w) / 2;
+                Self::draw_text_line(
+                    font,
+                    buffer,
+                    fb_w,
+                    fb_h,
+                    val_cx,
+                    ty,
+                    val_max,
+                    &row.value,
+                    palette.cursor,
+                    row.selected,
+                );
+            }
         }
 
-        // Footer status + Save & Close buttons
+        // Footer status + Copy MCP, Save & Close buttons
         if let Some(ref msg) = prefs.status_msg {
             let sy = prefs.save_btn.y + prefs.save_btn.h.saturating_sub(cell_h) / 2;
             Self::draw_text_line(
@@ -1174,12 +1227,42 @@ impl SoftbufferRenderer {
                 fb_h,
                 r.x + 14,
                 sy,
-                prefs.save_btn.x.saturating_sub(10),
+                prefs.mcp_btn.x.saturating_sub(10),
                 msg,
                 palette.ansi[2],
                 false,
             );
         }
+
+        let mcp_bg = if prefs.mcp_hovered {
+            row_sel_bg
+        } else {
+            btn_bg
+        };
+        Self::fill_rect(
+            buffer,
+            fb_w,
+            fb_h,
+            prefs.mcp_btn.x,
+            prefs.mcp_btn.y,
+            prefs.mcp_btn.w,
+            prefs.mcp_btn.h,
+            mcp_bg.to_u32(),
+        );
+        let mcp_label = prefs.mcp_label;
+        let mlw = mcp_label.chars().count() as u32 * cell_w;
+        Self::draw_text_line(
+            font,
+            buffer,
+            fb_w,
+            fb_h,
+            prefs.mcp_btn.x + prefs.mcp_btn.w.saturating_sub(mlw) / 2,
+            prefs.mcp_btn.y + prefs.mcp_btn.h.saturating_sub(cell_h) / 2,
+            prefs.mcp_btn.x + prefs.mcp_btn.w,
+            mcp_label,
+            palette.default_fg,
+            false,
+        );
 
         let save_bg = if prefs.save_hovered {
             accent_bg

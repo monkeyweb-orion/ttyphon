@@ -5,7 +5,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{CursorIcon, ImePurpose, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, Icon, ImePurpose, WindowAttributes, WindowId};
 
 use super::{open_url, App, AppEvent, ImePreedit, MULTI_CLICK_WINDOW, SYNC_OUTPUT_MAX_WAIT};
 use crate::config::THEME_PRESETS;
@@ -24,19 +24,81 @@ use crate::workspace::SplitDirection;
 impl App {
     fn handle_preferences_key(&mut self, event: &KeyEvent) {
         let ctrl = self.modifiers.control_key();
+        let alt = self.modifiers.alt_key();
         if ctrl {
             if let Key::Character(ref s) = event.logical_key {
                 if s.eq_ignore_ascii_case("s") {
+                    if self.preferences.is_editing() {
+                        if self
+                            .preferences
+                            .commit_editing(&mut self.config, self.locale)
+                            == PrefOutcome::ConfigChanged
+                        {
+                            self.apply_live_preferences();
+                        } else if self.preferences.is_editing() {
+                            self.request_redraw();
+                            return;
+                        }
+                    }
                     self.save_preferences();
+                    return;
+                }
+                if s.eq_ignore_ascii_case("u") && self.preferences.is_editing() {
+                    self.preferences.clear_edit_text();
+                    self.request_redraw();
                     return;
                 }
             }
         }
+
+        if self.preferences.is_editing() {
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.preferences.cancel_editing();
+                    self.request_redraw();
+                }
+                Key::Named(NamedKey::Enter) => {
+                    if self
+                        .preferences
+                        .commit_editing(&mut self.config, self.locale)
+                        == PrefOutcome::ConfigChanged
+                    {
+                        self.apply_live_preferences();
+                    } else {
+                        self.request_redraw();
+                    }
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    self.preferences.pop_edit_char();
+                    self.request_redraw();
+                }
+                Key::Named(NamedKey::Delete) => {
+                    self.preferences.clear_edit_text();
+                    self.request_redraw();
+                }
+                Key::Dead(_) => {}
+                _ => {
+                    if !ctrl && !alt {
+                        if let Some(ref txt) = event.text {
+                            self.preferences.push_edit_text(txt);
+                            self.request_redraw();
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
                 self.preferences.close();
                 self.update_cursor_icon();
                 self.request_redraw();
+            }
+            Key::Named(NamedKey::F2) => {
+                if self.preferences.start_editing_selected(&self.config) {
+                    self.request_redraw();
+                }
             }
             Key::Named(NamedKey::ArrowDown) => {
                 self.preferences.move_selection(1);
@@ -502,6 +564,8 @@ impl App {
                 self.execute_menu_action(MenuAction::ToggleMenuBar, event_loop)
             }
             PaletteAction::ToggleIpc => self.execute_menu_action(MenuAction::ToggleIpc, event_loop),
+            PaletteAction::CopyMcpConfig => self.copy_mcp_config_to_clipboard(),
+            PaletteAction::CopyShellIntegration => self.copy_shell_integration_to_clipboard(),
             PaletteAction::OpenPreferences => self.open_preferences(),
             PaletteAction::ApplyTheme(idx) => {
                 if let Some(preset) = THEME_PRESETS.get(idx) {
@@ -524,6 +588,7 @@ impl ApplicationHandler<AppEvent> for App {
 
         let attrs = WindowAttributes::default()
             .with_title(self.config.window.title.clone())
+            .with_window_icon(load_window_icon())
             .with_transparent(true)
             .with_inner_size(LogicalSize::new(
                 self.config.window.width,
@@ -563,8 +628,26 @@ impl ApplicationHandler<AppEvent> for App {
         self.renderer = Some(renderer);
         self.window = Some(window);
 
-        let bounds = self.workspace_bounds();
-        let (cols, rows) = compute_grid_size(bounds.w, bounds.h, cell_w, cell_h, pad_x, pad_y);
+        let (cols, rows) =
+            if self.config.window.columns.is_some() || self.config.window.rows.is_some() {
+                if let Some((w, h)) = self.apply_configured_window_size() {
+                    let top = self.menu_bar_height();
+                    compute_grid_size(
+                        w,
+                        h.saturating_sub(top).max(1),
+                        cell_w,
+                        cell_h,
+                        pad_x,
+                        pad_y,
+                    )
+                } else {
+                    let bounds = self.workspace_bounds();
+                    compute_grid_size(bounds.w, bounds.h, cell_w, cell_h, pad_x, pad_y)
+                }
+            } else {
+                let bounds = self.workspace_bounds();
+                compute_grid_size(bounds.w, bounds.h, cell_w, cell_h, pad_x, pad_y)
+            };
 
         eprintln!(
             "ttyphon started | renderer: {} | lang: {} | grid: {}x{} | cell: {}x{}px",
@@ -706,6 +789,8 @@ impl ApplicationHandler<AppEvent> for App {
                     if !text.is_empty() {
                         if self.palette_cmd.open {
                             self.palette_cmd.push_query(&text);
+                        } else if self.preferences.is_editing() {
+                            self.preferences.push_edit_text(&text);
                         } else if let Some(ref mut val) = self.rename_tab_value {
                             let filtered: String =
                                 text.chars().filter(|c| !c.is_control()).collect();
@@ -977,7 +1062,22 @@ impl ApplicationHandler<AppEvent> for App {
                             cell_h,
                         ) {
                             PrefOutcome::ConfigChanged => self.apply_live_preferences(),
-                            PrefOutcome::SaveRequested => self.save_preferences(),
+                            PrefOutcome::CopyMcpRequested => self.copy_mcp_config_to_clipboard(),
+                            PrefOutcome::SaveRequested => {
+                                if self.preferences.is_editing() {
+                                    if self
+                                        .preferences
+                                        .commit_editing(&mut self.config, self.locale)
+                                        == PrefOutcome::ConfigChanged
+                                    {
+                                        self.apply_live_preferences();
+                                    } else if self.preferences.is_editing() {
+                                        self.request_redraw();
+                                        return;
+                                    }
+                                }
+                                self.save_preferences();
+                            }
                             PrefOutcome::CloseRequested => {
                                 self.preferences.close();
                                 self.update_cursor_icon();
@@ -1729,5 +1829,27 @@ impl ApplicationHandler<AppEvent> for App {
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
+    }
+}
+
+fn load_window_icon() -> Option<Icon> {
+    const ICON_PNG: &[u8] = include_bytes!("../../packaging/linux/ttyphon-64.png");
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(ICON_PNG));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().ok()?;
+    let buf_size = reader.output_buffer_size()?;
+    let mut buf = vec![0u8; buf_size];
+    let info = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(info.buffer_size());
+    Icon::from_rgba(buf, info.width, info.height).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_embedded_window_icon() {
+        assert!(load_window_icon().is_some());
     }
 }

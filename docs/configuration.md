@@ -23,8 +23,10 @@ ttyphon --print-default-config > ~/.config/ttyphon/ttyphon.toml
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `width` | `u32` | `960` | Initial logical window width (`200..=8192`) |
-| `height` | `u32` | `600` | Initial logical window height (`120..=8192`) |
+| `width` | `u32` | `960` | Initial logical window width in pixels (`200..=8192`) |
+| `height` | `u32` | `600` | Initial logical window height in pixels (`120..=8192`) |
+| `columns` | `u16` (optional) | *(unset)* | Initial window width in terminal columns (`20..=500`); overrides `width` when set |
+| `rows` | `u16` (optional) | *(unset)* | Initial window height in terminal rows (`5..=200`); overrides `height` when set |
 | `padding_x` | `u32` | `8` | Horizontal inner padding in pixels (`0..=128`) |
 | `padding_y` | `u32` | `8` | Vertical inner padding in pixels (`0..=128`) |
 | `title` | `string` | `"ttyphon"` | Default window title |
@@ -80,6 +82,7 @@ Built-in theme presets available in **Preferences (`Ctrl+,`)** and **Command Pal
 - **Dracula**
 - **Gruvbox Dark**
 - **Solarized Light**
+- **Matrix** (`#00FF41` green text on `#000000` black background)
 
 ### `[ipc]`
 

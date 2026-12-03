@@ -6,7 +6,7 @@
 
 ## 1. Enable IPC in `ttyphon`
 
-IPC is **disabled by default**. Enable it either per-session via CLI:
+IPC is **disabled by default**. You can enable it in **Preferences (`Ctrl+,`)** (toggle **IPC / MCP Server (AI)**, choose the 3-mode execution policy **Ask in UI / Read-Only / Auto-Allow**, and click **Copy MCP** to copy the ready-to-paste client JSON — or run **Copy MCP Config JSON** from the Command Palette `Ctrl+Shift+P`), per-session via CLI:
 
 ```bash
 ttyphon --ipc

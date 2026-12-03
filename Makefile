@@ -13,6 +13,8 @@ install: build
 	install -Dm755 $(BIN) "$(DESTDIR)$(PREFIX)/bin/ttyphon"
 	install -Dm644 packaging/linux/ttyphon.desktop "$(DESTDIR)$(PREFIX)/share/applications/ttyphon.desktop"
 	install -Dm644 packaging/linux/ttyphon.svg "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/ttyphon.svg"
+	install -Dm644 packaging/linux/ttyphon.png "$(DESTDIR)$(PREFIX)/share/icons/hicolor/256x256/apps/ttyphon.png"
+	install -Dm644 packaging/linux/ttyphon-64.png "$(DESTDIR)$(PREFIX)/share/icons/hicolor/64x64/apps/ttyphon.png"
 	install -Dm644 packaging/linux/io.github.monkeyweb_orion.ttyphon.metainfo.xml "$(DESTDIR)$(PREFIX)/share/metainfo/io.github.monkeyweb_orion.ttyphon.metainfo.xml"
 	install -Dm644 packaging/linux/ttyphon.1 "$(DESTDIR)$(PREFIX)/share/man/man1/ttyphon.1"
 	install -Dm644 packaging/completions/ttyphon.bash "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/ttyphon"
@@ -29,11 +31,16 @@ install-user:
 	@if command -v update-desktop-database >/dev/null 2>&1; then \
 		update-desktop-database "$(HOME)/.local/share/applications" 2>/dev/null || true; \
 	fi
+	@if command -v gtk-update-icon-cache >/dev/null 2>&1; then \
+		gtk-update-icon-cache -q -t -f "$(HOME)/.local/share/icons/hicolor" 2>/dev/null || true; \
+	fi
 
 uninstall:
 	rm -f "$(DESTDIR)$(PREFIX)/bin/ttyphon"
 	rm -f "$(DESTDIR)$(PREFIX)/share/applications/ttyphon.desktop"
 	rm -f "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/ttyphon.svg"
+	rm -f "$(DESTDIR)$(PREFIX)/share/icons/hicolor/256x256/apps/ttyphon.png"
+	rm -f "$(DESTDIR)$(PREFIX)/share/icons/hicolor/64x64/apps/ttyphon.png"
 	rm -f "$(DESTDIR)$(PREFIX)/share/metainfo/io.github.monkeyweb_orion.ttyphon.metainfo.xml"
 	rm -f "$(DESTDIR)$(PREFIX)/share/man/man1/ttyphon.1"
 	rm -f "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/ttyphon"

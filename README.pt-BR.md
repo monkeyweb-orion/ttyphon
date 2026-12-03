@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="packaging/linux/ttyphon.png" alt="Mascote do ttyphon" width="128" height="128" />
+</p>
+
 # ttyphon
 
 [![CI](https://github.com/monkeyweb-orion/ttyphon/actions/workflows/ci.yml/badge.svg)](https://github.com/monkeyweb-orion/ttyphon/actions/workflows/ci.yml)

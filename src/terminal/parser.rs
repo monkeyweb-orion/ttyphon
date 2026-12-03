@@ -722,7 +722,14 @@ impl Perform for Terminal {
                     }
                     b"C" => {
                         if let Some(block) = self.command_blocks.back_mut() {
-                            block.output_start_row = Some(abs_row + 1);
+                            // Real shells (bash/zsh/fish) echo CRLF on Enter before preexec emits OSC 133;C
+                            // at col 0 of the next line; inline emitters send OSC 133;C before CRLF.
+                            let out_row = if abs_row > block.command_row && col == 0 {
+                                abs_row
+                            } else {
+                                abs_row + 1
+                            };
+                            block.output_start_row = Some(out_row);
                         }
                     }
                     b"D" => {

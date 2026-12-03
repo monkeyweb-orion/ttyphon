@@ -37,6 +37,8 @@ make install DESTDIR=%{buildroot} PREFIX=%{_prefix}
 %{_bindir}/ttyphon
 %{_datadir}/applications/ttyphon.desktop
 %{_datadir}/icons/hicolor/scalable/apps/ttyphon.svg
+%{_datadir}/icons/hicolor/256x256/apps/ttyphon.png
+%{_datadir}/icons/hicolor/64x64/apps/ttyphon.png
 %{_datadir}/metainfo/io.github.monkeyweb_orion.ttyphon.metainfo.xml
 %{_mandir}/man1/ttyphon.1*
 %{_datadir}/bash-completion/completions/ttyphon

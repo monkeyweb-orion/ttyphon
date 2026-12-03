@@ -20,8 +20,8 @@ mkdir -p "$APPDIR" "$ROOT_DIR/dist"
 make install DESTDIR="$APPDIR" PREFIX=/usr
 
 cp "$APPDIR/usr/share/applications/ttyphon.desktop" "$APPDIR/ttyphon.desktop"
-cp "$APPDIR/usr/share/icons/hicolor/scalable/apps/ttyphon.svg" "$APPDIR/ttyphon.svg"
-ln -sf ttyphon.svg "$APPDIR/.DirIcon"
+cp "$APPDIR/usr/share/icons/hicolor/256x256/apps/ttyphon.png" "$APPDIR/ttyphon.png"
+ln -sf ttyphon.png "$APPDIR/.DirIcon"
 
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh

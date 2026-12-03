@@ -122,6 +122,7 @@ pub struct App {
     pub(super) next_blink_at: Option<Instant>,
     pub(super) ime_preedit: Option<ImePreedit>,
     pub(super) last_ime_cursor_area: Option<(i32, i32, u32, u32)>,
+    pub(super) last_applied_window_size: (Option<u16>, Option<u16>, u32, u32),
 
     // Synchronized output (?2026) redraw batching & notification rate limit
     pub(super) sync_started_at: Option<Instant>,
@@ -151,6 +152,12 @@ impl App {
         let palette = config.build_palette();
         let keymap = KeyMap::from_overrides(&config.keybindings);
         let show_menu_bar = config.window.show_menu_bar;
+        let initial_window_size = (
+            config.window.columns,
+            config.window.rows,
+            config.window.width,
+            config.window.height,
+        );
         Self {
             cli,
             config,
@@ -177,6 +184,7 @@ impl App {
             next_blink_at: None,
             ime_preedit: None,
             last_ime_cursor_area: None,
+            last_applied_window_size: initial_window_size,
             sync_started_at: None,
             last_notification_at: None,
             cursor_px: (0.0, 0.0),
@@ -499,6 +507,54 @@ impl App {
         self.request_redraw();
     }
 
+    /// Resizes the OS window to match configured `columns`/`rows` (or `width`/`height` in pixels).
+    /// Returns the target physical `(width, height)` when cell dimensions were applied.
+    pub(super) fn apply_configured_window_size(&mut self) -> Option<(u32, u32)> {
+        let (window, renderer) = (self.window.as_ref()?, self.renderer.as_mut()?);
+        let (cell_w, cell_h) = renderer.cell_size();
+        let (pad_x, pad_y) = renderer.padding();
+        let top_chrome = self.menu.bar_height(cell_h)
+            + if self.workspace.tabs.len() <= 1 {
+                0
+            } else {
+                cell_h + 10
+            };
+
+        let target = if self.config.window.columns.is_some() || self.config.window.rows.is_some() {
+            let scale = window.scale_factor();
+            let w = self
+                .config
+                .window
+                .columns
+                .map(|c| c as u32 * cell_w + pad_x * 2)
+                .unwrap_or_else(|| (self.config.window.width as f64 * scale).round() as u32)
+                .clamp(200, 8192);
+            let h = self
+                .config
+                .window
+                .rows
+                .map(|r| r as u32 * cell_h + pad_y * 2 + top_chrome)
+                .unwrap_or_else(|| (self.config.window.height as f64 * scale).round() as u32)
+                .clamp(120, 8192);
+            let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+            let _ = renderer.resize(w, h);
+            Some((w, h))
+        } else {
+            let _ = window.request_inner_size(winit::dpi::LogicalSize::new(
+                self.config.window.width,
+                self.config.window.height,
+            ));
+            None
+        };
+        self.last_applied_window_size = (
+            self.config.window.columns,
+            self.config.window.rows,
+            self.config.window.width,
+            self.config.window.height,
+        );
+        target
+    }
+
     pub(super) fn apply_live_preferences(&mut self) {
         self.locale = Locale::resolve(&self.config.window.language);
         let new_palette = self.config.build_palette();
@@ -529,6 +585,16 @@ impl App {
             eprintln!("ttyphon IPC socket stopped");
         }
 
+        if (
+            self.config.window.columns,
+            self.config.window.rows,
+            self.config.window.width,
+            self.config.window.height,
+        ) != self.last_applied_window_size
+        {
+            self.apply_configured_window_size();
+        }
+
         self.sync_all_panes_to_layout();
         self.request_redraw();
     }
@@ -545,6 +611,54 @@ impl App {
             }
         }
         self.request_redraw();
+    }
+
+    pub(super) fn resolve_ttyphon_command_for_snippet() -> String {
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join("ttyphon");
+                if candidate.is_file() {
+                    return "ttyphon".to_string();
+                }
+            }
+        }
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_string))
+            .unwrap_or_else(|| "ttyphon".to_string())
+    }
+
+    pub(super) fn copy_mcp_config_to_clipboard(&mut self) {
+        let cmd = Self::resolve_ttyphon_command_for_snippet();
+        let snippet = serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "ttyphon": {
+                    "command": cmd,
+                    "args": ["--mcp"]
+                }
+            }
+        }))
+        .unwrap_or_default();
+        self.clipboard.set_clipboard(&snippet);
+        if self.preferences.open {
+            self.preferences.status_msg = Some(self.locale.strings().msg_copied_mcp.to_string());
+            self.request_redraw();
+        }
+        eprintln!("ttyphon: MCP client JSON config copied to clipboard");
+    }
+
+    pub(super) fn copy_shell_integration_to_clipboard(&mut self) {
+        let cmd = Self::resolve_ttyphon_command_for_snippet();
+        let shell_env = std::env::var("SHELL").unwrap_or_default();
+        let snippet = if shell_env.ends_with("/zsh") || shell_env == "zsh" {
+            format!("eval \"$({cmd} --shell-integration zsh)\"")
+        } else if shell_env.ends_with("/fish") || shell_env == "fish" {
+            format!("{cmd} --shell-integration fish | source")
+        } else {
+            format!("eval \"$({cmd} --shell-integration bash)\"")
+        };
+        self.clipboard.set_clipboard(&snippet);
+        eprintln!("ttyphon: shell integration snippet copied to clipboard: {snippet}");
     }
 
     pub(super) fn should_forward_mouse(&self, pane_id: PaneId) -> bool {
@@ -643,11 +757,23 @@ impl App {
             self.menu.show_bar = new_cfg.window.show_menu_bar;
             self.menu.close_popups();
         }
+        let window_size_changed = (
+            new_cfg.window.columns,
+            new_cfg.window.rows,
+            new_cfg.window.width,
+            new_cfg.window.height,
+        ) != self.last_applied_window_size;
         self.locale = Locale::resolve(&new_cfg.window.language);
         self.keymap = KeyMap::from_overrides(&new_cfg.keybindings);
         self.config = new_cfg;
+        if window_size_changed {
+            self.apply_configured_window_size();
+        }
         if self.config.ipc.enabled {
             self.start_ipc_if_enabled();
+        } else if self.ipc_server.is_some() {
+            self.ipc_server = None;
+            eprintln!("ttyphon IPC socket stopped");
         }
         if size_changed || padding_changed || family_changed || menu_bar_changed {
             self.sync_all_panes_to_layout();

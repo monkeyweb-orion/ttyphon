@@ -24,6 +24,8 @@ pub enum PaletteAction {
     ZoomReset,
     ToggleMenuBar,
     ToggleIpc,
+    CopyMcpConfig,
+    CopyShellIntegration,
     OpenPreferences,
     ApplyTheme(usize),
     Quit,
@@ -379,6 +381,18 @@ fn all_palette_items(s: &'static Strings) -> Vec<PaletteItem> {
             shortcut: "",
             keywords: "ipc mcp server ai socket",
             action: PaletteAction::ToggleIpc,
+        },
+        PaletteItem {
+            label: s.act_copy_mcp_config.to_string(),
+            shortcut: "",
+            keywords: "copy mcp json config ai claude cursor gemini zed",
+            action: PaletteAction::CopyMcpConfig,
+        },
+        PaletteItem {
+            label: s.act_copy_shell_integration.to_string(),
+            shortcut: "",
+            keywords: "copy shell integration osc133 bash zsh fish",
+            action: PaletteAction::CopyShellIntegration,
         },
         PaletteItem {
             label: s.act_quit.to_string(),

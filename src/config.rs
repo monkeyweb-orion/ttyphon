@@ -13,6 +13,9 @@ pub const DEFAULT_CONFIG_TOML: &str = r##"# ttyphon configuration (~/.config/tty
 [window]
 width = 960
 height = 600
+# Optional initial size in character cells (overrides width/height when set)
+# columns = 120
+# rows = 36
 padding_x = 8
 padding_y = 8
 title = "ttyphon"
@@ -106,6 +109,8 @@ impl Default for IpcConfig {
 pub struct WindowConfig {
     pub width: u32,
     pub height: u32,
+    pub columns: Option<u16>,
+    pub rows: Option<u16>,
     pub padding_x: u32,
     pub padding_y: u32,
     pub title: String,
@@ -120,6 +125,8 @@ impl Default for WindowConfig {
         Self {
             width: 960,
             height: 600,
+            columns: None,
+            rows: None,
             padding_x: 8,
             padding_y: 8,
             title: "ttyphon".to_string(),
@@ -256,6 +263,14 @@ pub const THEME_PRESETS: &[ThemePreset] = &[
         selection_bg: "#EEE8D5",
         selection_fg: "#073642",
     },
+    ThemePreset {
+        name: "Matrix",
+        foreground: "#00FF41",
+        background: "#000000",
+        cursor: "#39FF14",
+        selection_bg: "#003B00",
+        selection_fg: "#B8FFBE",
+    },
 ];
 
 impl Config {
@@ -353,6 +368,12 @@ impl Config {
     fn sanitize(&mut self) {
         self.window.width = self.window.width.clamp(200, 8192);
         self.window.height = self.window.height.clamp(120, 8192);
+        self.window.columns = self
+            .window
+            .columns
+            .filter(|&c| c > 0)
+            .map(|c| c.clamp(20, 500));
+        self.window.rows = self.window.rows.filter(|&r| r > 0).map(|r| r.clamp(5, 200));
         self.window.padding_x = self.window.padding_x.min(128);
         self.window.padding_y = self.window.padding_y.min(128);
         self.window.opacity = if self.window.opacity.is_finite() {
@@ -522,5 +543,29 @@ mod tests {
         cfg.window.opacity = 1.5;
         cfg.sanitize();
         assert_eq!(cfg.window.opacity, 1.0);
+    }
+
+    #[test]
+    fn parses_initial_columns_rows_and_matrix_theme() {
+        let mut cfg: Config = toml::from_str(
+            r#"
+            [window]
+            columns = 120
+            rows = 36
+            "#,
+        )
+        .expect("valid cell window size");
+        cfg.sanitize();
+        assert_eq!(cfg.window.columns, Some(120));
+        assert_eq!(cfg.window.rows, Some(36));
+
+        let matrix = THEME_PRESETS
+            .iter()
+            .find(|t| t.name == "Matrix")
+            .expect("Matrix theme preset");
+        cfg.apply_theme_preset(matrix);
+        let pal = cfg.build_palette();
+        assert_eq!(pal.default_fg, Rgb::new(0x00, 0xFF, 0x41));
+        assert_eq!(pal.default_bg, Rgb::new(0x00, 0x00, 0x00));
     }
 }
